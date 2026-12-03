@@ -40,6 +40,10 @@ def compute_metrics(dispatch, forecast, prices, params, baseline_grid_buy):
     payback = capex / net_cashflow if net_cashflow > 0 else 999
     # NPV (假设折现率 6%)
     npv = npf.npv(0.06, [-capex] + [net_cashflow] * 10)
+    # 内部收益率 IRR（10年现金流）
+    irr = npf.irr([-capex] + [net_cashflow] * 10)
+    if not np.isfinite(irr):
+        irr = None
 
     return {
         "self_use_rate": self_use_rate,
@@ -47,5 +51,6 @@ def compute_metrics(dispatch, forecast, prices, params, baseline_grid_buy):
         "co2_reduction": co2_reduction,
         "annual_saving": annual_saving,
         "payback": payback,
-        "npv": npv
+        "npv": npv,
+        "irr": irr
     }
