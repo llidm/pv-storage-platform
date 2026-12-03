@@ -200,7 +200,7 @@ st.markdown('<div class="sub-title">Photovoltaic-Storage-Load Synergistic Optimi
             unsafe_allow_html=True)
 
 with st.sidebar:
-    st.markdown("### 🛠 参数配置中心")
+    st.markdown("**🛠 参数配置中心**")
     st.markdown("---")
     st.markdown("**📂 时序数据上传（CSV）**")
     st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则默认使用内置样例数据")
@@ -405,7 +405,7 @@ nav_selection = st.radio(
 )
 
 if nav_selection == "📊 核心调度与效益":
-    st.markdown("### 📌 年度综合效益核算")
+    st.markdown("**📌 年度综合效益核算**")
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     # 计算一个边际减排成本（多降一吨碳，需要多花多少钱）
     carbon_marginal_cost = (metrics['annual_saving'] / metrics['co2_reduction']) if metrics['co2_reduction'] > 0 else 0
@@ -437,7 +437,7 @@ if nav_selection == "📊 核心调度与效益":
     st.caption(f"当前数据源：{'上传的真实时序 CSV' if use_real_data else '内置样例数据（未上传 CSV 时默认使用）'}")
 
 elif nav_selection == "🔍 多方案深度对比":
-    st.markdown("### 🔍 多配置方案测算对比")
+    st.markdown("**🔍 多配置方案测算对比**")
     st.info("系统自动测算 100kWh / 200kWh / 300kWh 三种储能配置的经济与减排效益。")
     compare_results = []
     for cap in [100, 200, 300]:
@@ -474,7 +474,7 @@ elif nav_selection == "🔍 多方案深度对比":
     st.plotly_chart(fig_compare, use_container_width=True)
 
 elif nav_selection == "📉 敏感性边界分析":
-    st.markdown("### 📉 电价波动敏感性分析")
+    st.markdown("**📉 电价波动敏感性分析**")
     st.info("系统测算当电价在 ±20% 范围波动时，项目经济性的边界与抗风险能力。")
     price_factors = [0.8, 0.9, 1.0, 1.1, 1.2]
     sensitivity_results = []
@@ -513,7 +513,7 @@ elif nav_selection == "📉 敏感性边界分析":
     st.plotly_chart(fig_sens, use_container_width=True)
 
 elif nav_selection == "📄 智能评估报告导出":
-    st.markdown("### 📄 生成智能评估报告")
+    st.markdown("**📄 生成智能评估报告**")
     st.write("基于当前系统参数，自动生成排版精美的专业报告。")
     # 报告里展示当前碳因子说明（分时时序）
     report_html = f"""
@@ -573,17 +573,17 @@ elif nav_selection == "📄 智能评估报告导出":
         )
     with col_tip:
         st.info("💡 下载后双击文件即可在浏览器中打开，按 `Ctrl+P` 可直接另存为 PDF。")
-    st.markdown("<br>### 👀 报告在线预览", unsafe_allow_html=True)
+    st.markdown("<br><b>👀 报告在线预览</b>", unsafe_allow_html=True)
     components.html(report_html, height=500, scrolling=True)
 
 elif nav_selection == "🤖 AI 智能助手":
-    st.markdown("### 🤖 AI 智能助手")
+    st.markdown("**🤖 AI 智能助手**")
     if ai_ready:
         st.success("已连接 DeepSeek，可进行智能问答与诊断报告生成。")
     else:
         st.info("未配置 DeepSeek API Key：当前使用离线规则回答。到左侧「AI 助手设置」填入 Key 即可启用大模型。")
 
-    st.markdown("#### 💬 智能问答")
+    st.markdown("**💬 智能问答**")
     st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
 
     if "ai_messages" not in st.session_state:
@@ -618,7 +618,7 @@ elif nav_selection == "🤖 AI 智能助手":
         st.session_state.ai_messages = st.session_state.ai_messages[-20:]
 
     st.markdown("---")
-    st.markdown("#### 📄 AI 诊断报告")
+    st.markdown("**📄 AI 诊断报告**")
     st.caption("基于当前参数与指标自动生成 Markdown 诊断报告，可下载留档。")
     if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
         with st.spinner("正在生成诊断报告..."):

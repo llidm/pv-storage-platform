@@ -169,7 +169,7 @@ def _offline_report(context):
         "",
         "> 当前未配置 DeepSeek API Key，以下为基于系统指标的离线规则诊断；配置 Key 后可生成更完整的 AI 报告。",
         "",
-        "### 一、方案概况",
+        "**一、方案概况**",
         f"- 数据源：{ctx.get('data_source', '—')}",
         f"- 储能：{ctx.get('storage_kwh', '—')} kWh，充放电功率上限 "
         f"{ctx.get('p_ch_max_kw', '—')} kW / {ctx.get('p_dis_max_kw', '—')} kW",
@@ -177,7 +177,7 @@ def _offline_report(context):
         f"谷 {ctx.get('price_valley', '—')}",
         f"- 降碳权重：{ctx.get('carbon_weight', '—')}",
         "",
-        "### 二、核心指标解读",
+        "**二、核心指标解读**",
         f"- **IRR（内部收益率）**：{irr_txt}，衡量项目自身盈利能力。",
         f"- **静态回收期**：{_num(m.get('payback'), 1, ' 年')}；"
         f"**10 年 NPV**：{_num((m.get('npv') or 0) / 10000, 2, ' 万元')}。",
@@ -186,14 +186,14 @@ def _offline_report(context):
         f"- **减排经济性**：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}；"
         f"**光伏自用率**：{_num((m.get('self_use_rate') or 0) * 100, 1, '%')}。",
         "",
-        "### 三、主要发现",
+        "**三、主要发现**",
     ]
     lines.extend(f"- {item}" for item in findings)
-    lines.extend(["", "### 四、优化建议"])
+    lines.extend(["", "**四、优化建议**"])
     lines.extend(f"{i}. {tip}" for i, tip in enumerate(tips, 1))
     lines.extend([
         "",
-        "### 五、风险提示",
+        "**五、风险提示**",
         "- 结果基于当前 24 小时数据与固定投资假设（1000 元/kWh、寿命 10 年、年运维 2%、折现率 6%），"
         "实际项目需结合真实造价、电价政策与设备衰减复核。",
         f"- 当前最大需量为 {_num(d.get('peak_demand_kw'), 1, ' kW')}，"
