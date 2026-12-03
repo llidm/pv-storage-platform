@@ -9,6 +9,19 @@ from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from io import BytesIO
 
+# ============ 内置样例数据（未上传CSV时的默认数据源） ============
+SAMPLE_DF = pd.DataFrame({
+    "hour": list(range(24)),
+    "pv": [0, 0, 0, 0, 0, 0, 10, 40, 120, 260, 420, 380, 320, 240, 140, 60, 20, 0, 0, 0, 0, 0, 0, 0],
+    "load": [200, 195, 190, 192, 198, 205, 220, 245, 270, 300, 340, 360, 350, 330, 310, 290, 270, 250, 240, 230,
+             220, 215, 210, 205],
+    "emission_factor_ts": [0.52, 0.53, 0.54, 0.53, 0.52, 0.55, 0.62, 0.72, 0.78, 0.82, 0.80, 0.76,
+                           0.74, 0.75, 0.77, 0.81, 0.84, 0.86, 0.83, 0.78, 0.70, 0.61, 0.54, 0.52]
+})
+# 样例光伏出力对应的参考装机容量与效率（用于随侧边栏参数等比缩放）
+SAMPLE_PV_REF_CAPACITY = 500
+SAMPLE_PV_REF_EFFICIENCY = 0.85
+
 st.set_page_config(
     page_title="光储荷协同优化决策平台",
     layout="wide",
@@ -129,16 +142,9 @@ with st.sidebar:
     st.markdown("### 🛠 参数配置中心")
     st.markdown("---")
     st.markdown("**📂 时序数据上传（CSV）**")
-    st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则使用模拟数据")
-    template_df = pd.DataFrame({
-        "hour": list(range(24)),
-        "pv": [0, 0, 0, 0, 0, 0, 10, 40, 120, 260, 420, 380, 320, 240, 140, 60, 20, 0, 0, 0, 0, 0, 0, 0],
-        "load": [200, 195, 190, 192, 198, 205, 220, 245, 270, 300, 340, 360, 350, 330, 310, 290, 270, 250, 240, 230,
-                 220, 215, 210, 205],
-        "emission_factor_ts": [0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52]
-    })
+    st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则默认使用内置样例数据")
     buf = BytesIO()
-    template_df.to_csv(buf, index=False, encoding="utf-8-sig")
+    SAMPLE_DF.to_csv(buf, index=False, encoding="utf-8-sig")
     buf.seek(0)
     st.download_button(
         label="📥 下载CSV模板",
@@ -186,8 +192,8 @@ with st.sidebar:
         price_peak = st.number_input("峰段电价 (元/kWh)", value=1.2, step=0.05)
         price_flat = st.number_input("平段电价 (元/kWh)", value=0.7, step=0.05)
         price_valley = st.number_input("谷段电价 (元/kWh)", value=0.3, step=0.05)
-        # 模拟数据模式下，提供一套默认分时碳强度
-        st.caption("👉 模拟模式将自动加载内置分时碳因子；上传CSV时使用文件内emission_factor_ts")
+        # 未上传CSV时，提供一套默认的内置分时碳强度
+        st.caption("👉 未上传CSV时默认使用内置样例分时碳因子；上传CSV时使用文件内emission_factor_ts")
 
     st.markdown("---")
     st.markdown("**🎯 优化目标权重**")
@@ -195,19 +201,13 @@ with st.sidebar:
 
 T = 24
 hours = np.arange(T)
-# 模拟数据模式，内置一套分时碳强度
+# 未上传真实数据时，默认使用内置样例数据（光伏出力随装机容量/效率等比缩放）
 if not use_real_data:
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.05, T)
-    irradiance = 1000 * np.exp(-((hours - 12.5) ** 2) / (2 * 3.0 ** 2)) * (1 + noise)
-    irradiance = np.clip(irradiance, 0, 1000)
-    pv_forecast = pv_capacity * (irradiance / 1000.0) * pv_efficiency
-    load_base = 0.55 * pv_capacity
-    load_noise = np.random.normal(0, 0.02, T)
-    load_forecast = load_base * (1 + 0.3 * np.sin((hours - 8) * np.pi / 12)) * (1 + load_noise)
-    # 内置分时电网碳排放强度 单位 tCO2/MWh
-    emission_factor_ts = np.array([0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,
-                                   0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52])
+    pv_forecast = SAMPLE_DF["pv"].values.astype(float) \
+                  * (pv_capacity / SAMPLE_PV_REF_CAPACITY) \
+                  * (pv_efficiency / SAMPLE_PV_REF_EFFICIENCY)
+    load_forecast = SAMPLE_DF["load"].values.astype(float)
+    emission_factor_ts = SAMPLE_DF["emission_factor_ts"].values.astype(float)
 
 price_buy = np.ones(T) * price_flat
 price_buy[0:7] = price_valley  # 0~6 深夜谷段
@@ -272,9 +272,27 @@ fig3.update_layout(
     height=340, **layout_theme
 )
 
-st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>",
-            unsafe_allow_html=True)
-st.plotly_chart(fig3, use_container_width=True)
+# 🌱 碳排放时序图：基线（无储能）与优化后逐时碳排放对比
+fig_carbon = go.Figure()
+carbon_baseline = baseline_grid_buy * emission_factor_ts
+fig_carbon.add_trace(go.Scatter(
+    x=hours, y=carbon_baseline, name="基线碳排放 (无储能)", mode="lines",
+    line=dict(color='#b0bec5', width=2.5, dash='dash')))
+if res is not None:
+    carbon_opt = res["grid_buy"] * emission_factor_ts
+    fig_carbon.add_trace(go.Scatter(
+        x=hours, y=carbon_opt, name="优化后碳排放", mode="lines", fill='tozeroy',
+        line=dict(color='#2e7d32', width=3, shape='spline'),
+        fillcolor='rgba(46, 125, 50, 0.15)'))
+    fig_carbon.add_trace(go.Scatter(
+        x=hours, y=emission_factor_ts, name="分时碳因子", mode="lines", yaxis="y2",
+        line=dict(color='#ffa726', width=2, dash='dot')))
+fig_carbon.update_layout(
+    title="🌱 碳排放时序对比（逐时）",
+    xaxis_title="小时", yaxis_title="碳排放 (kgCO₂)",
+    yaxis2=dict(title="碳因子 (tCO₂/MWh)", overlaying='y', side='right', showgrid=False, color='#ffa726'),
+    height=360, **layout_theme
+)
 
 nav_selection = st.radio(
     "导航菜单",
@@ -305,6 +323,13 @@ if nav_selection == "📊 核心调度与效益":
         st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>⚡ 逐时智能调度策略</h4>",
                     unsafe_allow_html=True)
         st.plotly_chart(fig2, use_container_width=True)
+    st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>🌱 碳排放时序对比 (24h)</h4>",
+                unsafe_allow_html=True)
+    st.plotly_chart(fig_carbon, use_container_width=True)
+    st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>",
+                unsafe_allow_html=True)
+    st.plotly_chart(fig3, use_container_width=True)
+    st.caption(f"当前数据源：{'上传的真实时序 CSV' if use_real_data else '内置样例数据（未上传 CSV 时默认使用）'}")
 
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("### 🔍 多配置方案测算对比")
@@ -411,7 +436,7 @@ elif nav_selection == "📄 智能评估报告导出":
         <table>
             <tr><th>光伏装机容量</th><td>{pv_capacity} kW</td><th>储能配置容量</th><td>{storage_kwh} kWh</td></tr>
             <tr><th>降碳权重设定</th><td>{carbon_weight}</td><th>碳核算方式</th><td>分时区域电网碳排放强度时序</td></tr>
-            <tr><th>数据源</th><td>{'上传自定义时序CSV' if use_real_data else '内置模拟时序数据'}</td><td></td><td></td></tr>
+            <tr><th>数据源</th><td>{'上传自定义时序CSV' if use_real_data else '内置样例时序数据'}</td><td></td><td></td></tr>
         </table>
         <h3>02. 节能减排核心指标 (年度)</h3>
         <table>
