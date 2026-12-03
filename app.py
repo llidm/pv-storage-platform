@@ -9,7 +9,6 @@ from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from io import BytesIO
 
-
 st.set_page_config(
     page_title="光储荷协同优化决策平台",
     layout="wide",
@@ -20,7 +19,6 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-   
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
     [data-testid="stToolbar"] {display: none !important;}
@@ -28,7 +26,6 @@ st.markdown("""
         background-color: transparent !important;
         height: 3rem !important;
     }
-   
     .main-title {
         text-align: center;
         background: linear-gradient(90deg, #1b5e20, #4caf50, #2e7d32);
@@ -46,7 +43,6 @@ st.markdown("""
         margin-bottom: 30px;
         font-weight: 500;
     }
-   
     div[data-testid="stMetric"] {
         background-color: #ffffff !important;
         padding: 20px !important;
@@ -69,13 +65,11 @@ st.markdown("""
         font-weight: 900 !important;
         font-size: 2.1rem !important;
     }
-   
     [data-testid="stSidebar"] {
         background-color: #ffffff !important;
         border-right: 1px solid #e0e0e0;
         box-shadow: 2px 0 10px rgba(0,0,0,0.02);
     }
-   
     .stDownloadButton button {
         background: linear-gradient(135deg, #43a047, #2e7d32) !important;
         color: white !important;
@@ -91,7 +85,6 @@ st.markdown("""
         transform: scale(1.02);
         box-shadow: 0 6px 15px rgba(46, 125, 50, 0.5) !important;
     }
-    
     [data-testid="stRadio"] label > div:first-child {
         display: none !important;
     }
@@ -127,6 +120,7 @@ st.markdown("""
     }
 </style>
 """, unsafe_allow_html=True)
+
 st.markdown('<div class="main-title">🌿 光储荷协同智能调度系统</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-title">Photovoltaic-Storage-Load Synergistic Optimization Platform</div>',
             unsafe_allow_html=True)
@@ -134,14 +128,14 @@ st.markdown('<div class="sub-title">Photovoltaic-Storage-Load Synergistic Optimi
 with st.sidebar:
     st.markdown("### 🛠 参数配置中心")
     st.markdown("---")
-
     st.markdown("**📂 时序数据上传（CSV）**")
-    st.caption("格式：hour, pv, load，共24行；不上传则使用模拟数据")
-
+    st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则使用模拟数据")
     template_df = pd.DataFrame({
         "hour": list(range(24)),
-        "pv": [0,0,0,0,0,0,10,40,120,260,420,380,320,240,140,60,20,0,0,0,0,0,0,0],
-        "load": [200,195,190,192,198,205,220,245,270,300,340,360,350,330,310,290,270,250,240,230,220,215,210,205]
+        "pv": [0, 0, 0, 0, 0, 0, 10, 40, 120, 260, 420, 380, 320, 240, 140, 60, 20, 0, 0, 0, 0, 0, 0, 0],
+        "load": [200, 195, 190, 192, 198, 205, 220, 245, 270, 300, 340, 360, 350, 330, 310, 290, 270, 250, 240, 230,
+                 220, 215, 210, 205],
+        "emission_factor_ts": [0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52]
     })
     buf = BytesIO()
     template_df.to_csv(buf, index=False, encoding="utf-8-sig")
@@ -149,56 +143,59 @@ with st.sidebar:
     st.download_button(
         label="📥 下载CSV模板",
         data=buf,
-        file_name="光储荷时序模板.csv",
+        file_name="光储荷时序模板_分时碳因子.csv",
         mime="text/csv"
     )
-
     uploaded_file = st.file_uploader("上传光伏负荷时序表", type="csv")
     use_real_data = False
     pv_forecast = None
     load_forecast = None
+    emission_factor_ts = None
     if uploaded_file is not None:
         try:
             df_upload = pd.read_csv(uploaded_file)
-
-            need_cols = {"hour", "pv", "load"}
+            need_cols = {"hour", "pv", "load", "emission_factor_ts"}
             if not need_cols.issubset(df_upload.columns):
-                st.error("❌ CSV缺少必要列！必须包含 hour、pv、load")
+                st.error("❌ CSV缺少必要列！必须包含 hour、pv、load、emission_factor_ts")
             elif len(df_upload) != 24:
                 st.error("❌ 数据行数不对，必须是24个时刻（0~23点）")
             else:
                 df_upload = df_upload.sort_values("hour").reset_index(drop=True)
                 pv_forecast = df_upload["pv"].values.astype(float)
                 load_forecast = df_upload["load"].values.astype(float)
-
-                if np.any(pv_forecast < 0) or np.any(load_forecast < 0):
-                    st.error("❌ pv、load不能为负数！")
+                emission_factor_ts = df_upload["emission_factor_ts"].values.astype(float)
+                if np.any(pv_forecast < 0) or np.any(load_forecast < 0) or np.any(emission_factor_ts < 0):
+                    st.error("❌ pv、load、emission_factor_ts不能为负数！")
                 else:
-                    st.success("✅ 数据读取成功！使用上传真实时序数据")
+                    st.success("✅ 数据读取成功！使用上传真实时序数据（含分时碳因子）")
                     use_real_data = True
         except Exception as e:
             st.error(f"文件读取失败：{str(e)}")
+
     st.markdown("**🔆 光伏发电**")
     pv_capacity = st.number_input("光伏装机容量 (kW)", min_value=10, max_value=5000, value=500, step=10,
                                   disabled=use_real_data)
     pv_efficiency = st.slider("系统转换效率", 0.6, 1.0, 0.85, 0.01, disabled=use_real_data)
+
     st.markdown("**🔋 储能配置**")
     storage_kwh = st.number_input("储能系统容量 (kWh)", min_value=0, max_value=2000, value=200, step=10)
     p_ch_max = st.number_input("最大充电功率 (kW)", min_value=0, max_value=500, value=100, step=10)
     p_dis_max = st.number_input("最大放电功率 (kW)", min_value=0, max_value=500, value=100, step=10)
+
     with st.expander("⚙️ 外部环境与电价", expanded=False):
         price_peak = st.number_input("峰段电价 (元/kWh)", value=1.2, step=0.05)
         price_flat = st.number_input("平段电价 (元/kWh)", value=0.7, step=0.05)
         price_valley = st.number_input("谷段电价 (元/kWh)", value=0.3, step=0.05)
-        # 修复：增加 format="%.3f"，±按钮正常工作
-        emission_factor = st.number_input("电网排放因子 (tCO₂/MWh)", value=0.785, step=0.001, format="%.3f")
+        # 模拟数据模式下，提供一套默认分时碳强度
+        st.caption("👉 模拟模式将自动加载内置分时碳因子；上传CSV时使用文件内emission_factor_ts")
+
     st.markdown("---")
     st.markdown("**🎯 优化目标权重**")
     carbon_weight = st.slider("降碳权重 (0=纯经济, 1=纯降碳)", 0.0, 1.0, 0.0, 0.05)
 
 T = 24
 hours = np.arange(T)
-
+# 模拟数据模式，内置一套分时碳强度
 if not use_real_data:
     np.random.seed(42)
     noise = np.random.normal(0, 0.05, T)
@@ -208,17 +205,24 @@ if not use_real_data:
     load_base = 0.55 * pv_capacity
     load_noise = np.random.normal(0, 0.02, T)
     load_forecast = load_base * (1 + 0.3 * np.sin((hours - 8) * np.pi / 12)) * (1 + load_noise)
-
+    # 内置分时电网碳排放强度 单位 tCO2/MWh
+    emission_factor_ts = np.array([0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,
+                                   0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52])
 
 price_buy = np.ones(T) * price_flat
-price_buy[0:7] = price_valley      # 0~6 深夜谷段
-price_buy[11:14] = price_flat      # 中午光伏大发，平段
-price_buy[17:22] = price_peak       # 17~21 晚高峰，电价最贵，储能放电
+price_buy[0:7] = price_valley  # 0~6 深夜谷段
+price_buy[11:14] = price_flat  # 中午光伏大发，平段
+price_buy[17:22] = price_peak  # 17~21 晚高峰，电价最贵，储能放电
 
+# ✅ params 现在传入时序碳数组 emission_factor_ts，不再传固定 emission_factor
 params = {
-    "storage_kwh": storage_kwh, "p_ch_max": p_ch_max, "p_dis_max": p_dis_max,
-    "carbon_weight": carbon_weight, "emission_factor": emission_factor
+    "storage_kwh": storage_kwh,
+    "p_ch_max": p_ch_max,
+    "p_dis_max": p_dis_max,
+    "carbon_weight": carbon_weight,
+    "emission_factor_ts": emission_factor_ts
 }
+
 baseline_grid_buy = np.maximum(0, load_forecast - pv_forecast)
 res = run_optimization(pv_forecast, load_forecast, price_buy, params)
 metrics = compute_metrics(res, pv_forecast, price_buy, params, baseline_grid_buy)
@@ -253,22 +257,25 @@ if res is not None:
     )
 
 fig3 = go.Figure()
-fig3.add_trace(go.Scatter(x=hours, y=load_forecast, name="原始园区负荷", mode="lines", line=dict(color='#b0bec5', dash='dash')))
-
+fig3.add_trace(
+    go.Scatter(x=hours, y=load_forecast, name="原始园区负荷", mode="lines", line=dict(color='#b0bec5', dash='dash')))
 if res is not None:
     grid_curve = res["grid_buy"] + pv_forecast
-    fig3.add_trace(go.Scatter(x=hours, y=grid_curve, name="优化后电网取电", fill='tozeroy', line=dict(color='#2e7d32', width=3)))
+    fig3.add_trace(
+        go.Scatter(x=hours, y=grid_curve, name="优化后电网取电", fill='tozeroy', line=dict(color='#2e7d32', width=3)))
     peak_limit = res["peak_demand"]
-    fig3.add_hline(y=peak_limit, line_dash="dot", line_color="red", annotation_text=f"最大需量控制线: {peak_limit:.1f} kW")
-
+    fig3.add_hline(y=peak_limit, line_dash="dot", line_color="red",
+                   annotation_text=f"最大需量控制线: {peak_limit:.1f} kW")
 fig3.update_layout(
     title="📉 基于需量控制的园区负荷削峰效果",
     xaxis_title="小时", yaxis_title="功率 (kW)",
     height=340, **layout_theme
 )
 
-st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>", unsafe_allow_html=True)
+st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>",
+            unsafe_allow_html=True)
 st.plotly_chart(fig3, use_container_width=True)
+
 nav_selection = st.radio(
     "导航菜单",
     ["📊 核心调度与效益", "🔍 多方案深度对比", "📉 敏感性边界分析", "📄 智能评估报告导出"],
@@ -281,7 +288,6 @@ if nav_selection == "📊 核心调度与效益":
     m1, m2, m3, m4, m5 = st.columns(5)
     # 计算一个边际减排成本（多降一吨碳，需要多花多少钱）
     carbon_marginal_cost = (metrics['annual_saving'] / metrics['co2_reduction']) if metrics['co2_reduction'] > 0 else 0
-
     m1.metric("⚡ 光伏自用率", f"{metrics['self_use_rate'] * 100:.1f}%")
     m2.metric("🌱 年减碳量", f"{metrics['co2_reduction']:.1f} 吨")
     m3.metric("💰 年电费节省", f"{metrics['annual_saving'] / 10000:.2f} 万元")
@@ -299,6 +305,7 @@ if nav_selection == "📊 核心调度与效益":
         st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>⚡ 逐时智能调度策略</h4>",
                     unsafe_allow_html=True)
         st.plotly_chart(fig2, use_container_width=True)
+
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("### 🔍 多配置方案测算对比")
     st.info("系统自动测算 100kWh / 200kWh / 300kWh 三种储能配置的经济与减排效益。")
@@ -335,6 +342,7 @@ elif nav_selection == "🔍 多方案深度对比":
         "margin": dict(t=60)
     })
     st.plotly_chart(fig_compare, use_container_width=True)
+
 elif nav_selection == "📉 敏感性边界分析":
     st.markdown("### 📉 电价波动敏感性分析")
     st.info("系统测算当电价在 ±20% 范围波动时，项目经济性的边界与抗风险能力。")
@@ -373,9 +381,11 @@ elif nav_selection == "📉 敏感性边界分析":
         "margin": dict(t=60)
     })
     st.plotly_chart(fig_sens, use_container_width=True)
+
 elif nav_selection == "📄 智能评估报告导出":
     st.markdown("### 📄 生成智能评估报告")
     st.write("基于当前系统参数，自动生成排版精美的专业报告。")
+    # 报告里展示当前碳因子说明（分时时序）
     report_html = f"""
     <html>
     <head>
@@ -395,12 +405,12 @@ elif nav_selection == "📄 智能评估报告导出":
     <body>
         <div class="header">
             <h1>🌿 光储荷协同优化调度方案评估报告</h1>
-            <p style="text-align: center; color: #757575; font-size: 14px;">—— 基于多目标优化与智能测算生成 ——</p>
+            <p style="text-align: center; color: #757575; font-size: 14px;">—— 基于多目标优化与智能测算生成（分时碳排核算） ——</p>
         </div>
         <h3>01. 系统基础参数</h3>
         <table>
             <tr><th>光伏装机容量</th><td>{pv_capacity} kW</td><th>储能配置容量</th><td>{storage_kwh} kWh</td></tr>
-            <tr><th>降碳权重设定</th><td>{carbon_weight}</td><th>电网排放因子</th><td>{emission_factor:.3f} tCO₂/MWh</td></tr>
+            <tr><th>降碳权重设定</th><td>{carbon_weight}</td><th>碳核算方式</th><td>分时区域电网碳排放强度时序</td></tr>
             <tr><th>数据源</th><td>{'上传自定义时序CSV' if use_real_data else '内置模拟时序数据'}</td><td></td><td></td></tr>
         </table>
         <h3>02. 节能减排核心指标 (年度)</h3>
