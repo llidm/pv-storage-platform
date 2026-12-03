@@ -1,12 +1,14 @@
 """SQLite 数据库连接与 ORM 模型。"""
 
+import os
 from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
-DB_PATH = Path(__file__).resolve().parent / "pv_storage.db"
+# 默认放在 backend/pv_storage.db；云端可用 PV_DB_PATH 指向持久化磁盘
+DB_PATH = Path(os.getenv("PV_DB_PATH", str(Path(__file__).resolve().parent / "pv_storage.db")))
 engine = create_engine(
     f"sqlite:///{DB_PATH}",
     connect_args={"check_same_thread": False},

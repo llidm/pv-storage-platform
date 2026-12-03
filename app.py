@@ -14,8 +14,17 @@ from io import BytesIO
 import os
 import requests
 
-# 后端服务地址（可用环境变量 PV_API_URL 覆盖）
-API_BASE = os.getenv("PV_API_URL", "http://127.0.0.1:8000")
+# 后端服务地址：优先级 Streamlit Secrets > 环境变量 > 本地默认
+API_BASE = os.getenv("PV_API_URL", "http://127.0.0.1:8000").rstrip("/")
+try:
+    _secrets = st.secrets
+    API_BASE = str(_secrets.get("PV_API_URL", API_BASE)).rstrip("/")
+    # 把 Secrets 中的大模型配置同步到环境变量，供 core/ai/llm.py 读取
+    for _secret_key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL"):
+        if _secret_key in _secrets:
+            os.environ[_secret_key] = str(_secrets[_secret_key])
+except Exception:
+    pass
 
 # 自然语言调参：业务参数 -> 侧边栏控件 key
 PARAM_KEY_MAP = {
@@ -360,7 +369,7 @@ try:
                 "carbon_weight": float(carbon_weight),
             },
         },
-        timeout=20,
+        timeout=60,
     )
     api_resp.raise_for_status()
     payload = api_resp.json()
@@ -535,7 +544,7 @@ if nav_selection == "📊 核心调度与效益":
                         "metrics": {key: (None if value is None else float(value))
                                     for key, value in metrics.items()},
                     },
-                    timeout=10,
+                    timeout=30,
                 )
                 save_resp.raise_for_status()
                 st.success(f"已保存到 SQLite，方案 ID：{save_resp.json()['id']}")
@@ -547,7 +556,7 @@ if nav_selection == "📊 核心调度与效益":
     with st.expander("查看历史方案（最近 10 条）", expanded=False):
         try:
             history = requests.get(f"{API_BASE}/api/scenarios",
-                                   params={"limit": 10}, timeout=8).json()
+                                   params={"limit": 10}, timeout=15).json()
             if history:
                 history_df = pd.DataFrame(history).rename(columns={
                     "id": "ID", "name": "方案名称", "created_at": "保存时间",
@@ -584,7 +593,7 @@ elif nav_selection == "🔍 多方案深度对比":
                 },
                 "storage_caps": [100, 200, 300],
             },
-            timeout=40,
+            timeout=90,
         )
         compare_resp.raise_for_status()
         for item in compare_resp.json()["results"]:
@@ -658,7 +667,7 @@ elif nav_selection == "📉 敏感性边界分析":
                 },
                 "price_factors": price_factors,
             },
-            timeout=40,
+            timeout=90,
         )
         sensitivity_resp.raise_for_status()
         for item in sensitivity_resp.json()["results"]:
