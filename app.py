@@ -9,7 +9,21 @@ from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from core.ai.assistant import answer_question, generate_report
 from core.ai.llm import is_configured
+from core.ai.tuner import parse_instruction
 from io import BytesIO
+
+# 自然语言调参：业务参数 -> 侧边栏控件 key
+PARAM_KEY_MAP = {
+    "storage_kwh": "cfg_storage_kwh",
+    "p_ch_max": "cfg_p_ch_max",
+    "p_dis_max": "cfg_p_dis_max",
+    "pv_capacity": "cfg_pv_capacity",
+    "pv_efficiency": "cfg_pv_efficiency",
+    "price_peak": "cfg_price_peak",
+    "price_flat": "cfg_price_flat",
+    "price_valley": "cfg_price_valley",
+    "carbon_weight": "cfg_carbon_weight",
+}
 
 # ============ 内置样例数据（未上传CSV时的默认数据源） ============
 SAMPLE_DF = pd.DataFrame({
@@ -199,6 +213,27 @@ st.markdown('<div class="main-title">🌿 光储荷协同智能调度系统</div
 st.markdown('<div class="sub-title">Photovoltaic-Storage-Load Synergistic Optimization Platform</div>',
             unsafe_allow_html=True)
 
+# ============ 侧边栏参数默认值（仅首次初始化，之后可由自然语言调参覆盖） ============
+_PARAM_DEFAULTS = {
+    "cfg_pv_capacity": 500,
+    "cfg_pv_efficiency": 0.85,
+    "cfg_storage_kwh": 200,
+    "cfg_p_ch_max": 100,
+    "cfg_p_dis_max": 100,
+    "cfg_price_peak": 1.2,
+    "cfg_price_flat": 0.7,
+    "cfg_price_valley": 0.3,
+    "cfg_carbon_weight": 0.0,
+}
+for _key, _value in _PARAM_DEFAULTS.items():
+    st.session_state.setdefault(_key, _value)
+
+# ============ 自然语言调参：应用待更新参数（必须在侧边栏控件创建之前执行） ============
+if st.session_state.get("pending_param_update"):
+    for _key, _value in st.session_state["pending_param_update"].items():
+        st.session_state[_key] = _value
+    st.session_state["pending_param_update"] = {}
+
 with st.sidebar:
     st.markdown("**🛠 参数配置中心**")
     st.markdown("---")
@@ -240,25 +275,30 @@ with st.sidebar:
             st.error(f"文件读取失败：{str(e)}")
 
     st.markdown("**🔆 光伏发电**")
-    pv_capacity = st.number_input("光伏装机容量 (kW)", min_value=10, max_value=5000, value=500, step=10,
-                                  disabled=use_real_data)
-    pv_efficiency = st.slider("系统转换效率", 0.6, 1.0, 0.85, 0.01, disabled=use_real_data)
+    pv_capacity = st.number_input("光伏装机容量 (kW)", min_value=10, max_value=5000, step=10,
+                                  disabled=use_real_data, key="cfg_pv_capacity")
+    pv_efficiency = st.slider("系统转换效率", 0.6, 1.0, step=0.01, disabled=use_real_data,
+                              key="cfg_pv_efficiency")
 
     st.markdown("**🔋 储能配置**")
-    storage_kwh = st.number_input("储能系统容量 (kWh)", min_value=0, max_value=2000, value=200, step=10)
-    p_ch_max = st.number_input("最大充电功率 (kW)", min_value=0, max_value=500, value=100, step=10)
-    p_dis_max = st.number_input("最大放电功率 (kW)", min_value=0, max_value=500, value=100, step=10)
+    storage_kwh = st.number_input("储能系统容量 (kWh)", min_value=0, max_value=2000, step=10,
+                                  key="cfg_storage_kwh")
+    p_ch_max = st.number_input("最大充电功率 (kW)", min_value=0, max_value=500, step=10,
+                               key="cfg_p_ch_max")
+    p_dis_max = st.number_input("最大放电功率 (kW)", min_value=0, max_value=500, step=10,
+                                key="cfg_p_dis_max")
 
     with st.expander("⚙️ 外部环境与电价", expanded=False):
-        price_peak = st.number_input("峰段电价 (元/kWh)", value=1.2, step=0.05)
-        price_flat = st.number_input("平段电价 (元/kWh)", value=0.7, step=0.05)
-        price_valley = st.number_input("谷段电价 (元/kWh)", value=0.3, step=0.05)
+        price_peak = st.number_input("峰段电价 (元/kWh)", step=0.05, key="cfg_price_peak")
+        price_flat = st.number_input("平段电价 (元/kWh)", step=0.05, key="cfg_price_flat")
+        price_valley = st.number_input("谷段电价 (元/kWh)", step=0.05, key="cfg_price_valley")
         # 未上传CSV时，提供一套默认的内置分时碳强度
         st.caption("👉 未上传CSV时默认使用内置样例分时碳因子；上传CSV时使用文件内emission_factor_ts")
 
     st.markdown("---")
     st.markdown("**🎯 优化目标权重**")
-    carbon_weight = st.slider("降碳权重 (0=纯经济, 1=纯降碳)", 0.0, 1.0, 0.0, 0.05)
+    carbon_weight = st.slider("降碳权重 (0=纯经济, 1=纯降碳)", 0.0, 1.0, step=0.05,
+                              key="cfg_carbon_weight")
 
     st.markdown("---")
     st.markdown("**🤖 AI 助手设置（DeepSeek）**")
@@ -582,6 +622,41 @@ elif nav_selection == "🤖 AI 智能助手":
         st.success("已连接 DeepSeek，可进行智能问答与诊断报告生成。")
     else:
         st.info("未配置 DeepSeek API Key：当前使用离线规则回答。到左侧「AI 助手设置」填入 Key 即可启用大模型。")
+
+    st.markdown("**🛠 自然语言调参**")
+    st.caption("用一句话修改参数并自动重算，例如：帮我把储能降到 150 度、峰谷价差拉大。")
+    current_params = {
+        "storage_kwh": storage_kwh,
+        "p_ch_max": p_ch_max,
+        "p_dis_max": p_dis_max,
+        "pv_capacity": pv_capacity,
+        "pv_efficiency": pv_efficiency,
+        "price_peak": price_peak,
+        "price_flat": price_flat,
+        "price_valley": price_valley,
+        "carbon_weight": carbon_weight,
+    }
+    command = st.text_input("调参指令", key="nl_param_command",
+                            placeholder="例如：储能降到 150 度，峰谷价差拉大")
+    if st.button("✅ 应用到侧边栏并重算", key="nl_apply_btn"):
+        updates, notes = parse_instruction(command, current_params)
+        if use_real_data:
+            dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
+            for key in dropped:
+                updates.pop(key, None)
+            if dropped:
+                notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
+        if not updates:
+            st.warning("没有识别到可修改的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
+        else:
+            st.session_state["pending_param_update"] = {
+                PARAM_KEY_MAP[key]: value for key, value in updates.items()
+            }
+            st.session_state["param_apply_notes"] = notes
+            st.rerun()
+
+    if st.session_state.get("param_apply_notes"):
+        st.success("已应用：" + "；".join(st.session_state["param_apply_notes"]))
 
     st.markdown("**💬 智能问答**")
     st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
