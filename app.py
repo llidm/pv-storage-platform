@@ -7,7 +7,22 @@ import pandas as pd
 import numpy_financial as npf
 from core.optimizer import run_optimization
 from core.metrics import compute_metrics
+from core.ai.assistant import answer_question, generate_report
+from core.ai.llm import is_configured
 from io import BytesIO
+
+# ============ 内置样例数据（未上传CSV时的默认数据源） ============
+SAMPLE_DF = pd.DataFrame({
+    "hour": list(range(24)),
+    "pv": [0, 0, 0, 0, 0, 0, 10, 40, 120, 260, 420, 380, 320, 240, 140, 60, 20, 0, 0, 0, 0, 0, 0, 0],
+    "load": [200, 195, 190, 192, 198, 205, 220, 245, 270, 300, 340, 360, 350, 330, 310, 290, 270, 250, 240, 230,
+             220, 215, 210, 205],
+    "emission_factor_ts": [0.52, 0.53, 0.54, 0.53, 0.52, 0.55, 0.62, 0.72, 0.78, 0.82, 0.80, 0.76,
+                           0.74, 0.75, 0.77, 0.81, 0.84, 0.86, 0.83, 0.78, 0.70, 0.61, 0.54, 0.52]
+})
+# 样例光伏出力对应的参考装机容量与效率（用于随侧边栏参数等比缩放）
+SAMPLE_PV_REF_CAPACITY = 500
+SAMPLE_PV_REF_EFFICIENCY = 0.85
 
 st.set_page_config(
     page_title="光储荷协同优化决策平台",
@@ -45,7 +60,7 @@ st.markdown("""
     }
     div[data-testid="stMetric"] {
         background-color: #ffffff !important;
-        padding: 20px !important;
+        padding: 18px !important;
         border-radius: 12px !important;
         box-shadow: 0 4px 15px rgba(46, 125, 50, 0.08) !important;
         border-top: 4px solid #4caf50 !important;
@@ -57,13 +72,13 @@ st.markdown("""
     }
     div[data-testid="stMetric"] label {
         color: #555555 !important;
-        font-size: 1rem !important;
+        font-size: clamp(0.78rem, 0.9vw, 0.95rem) !important;
         font-weight: bold !important;
     }
     div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
         color: #2e7d32 !important;
         font-weight: 900 !important;
-        font-size: 2.1rem !important;
+        font-size: clamp(1.35rem, 1.6vw, 2rem) !important;
     }
     [data-testid="stSidebar"] {
         background-color: #ffffff !important;
@@ -85,38 +100,97 @@ st.markdown("""
         transform: scale(1.02);
         box-shadow: 0 6px 15px rgba(46, 125, 50, 0.5) !important;
     }
-    [data-testid="stRadio"] label > div:first-child {
+    /* 隐藏单选框圆点 */
+    [data-testid="stRadio"] label > div:first-child,
+    [data-testid="stRadioGroup"] [data-testid="stRadioOption"] > div > div:first-child {
         display: none !important;
+    }
+    /* 让导航容器占满内容区宽度，实现整体居中 */
+    [data-testid="stElementContainer"]:has([data-testid="stRadio"]) {
+        width: 100% !important;
+        display: flex !important;
+        justify-content: center !important;
     }
     [data-testid="stRadio"] {
         display: flex !important;
         justify-content: center !important;
         width: 100% !important;
-        margin-top: 20px !important;
+        margin-top: 24px !important;
     }
+    [data-testid="stRadioGroup"],
     div[role="radiogroup"] {
         display: flex !important;
         justify-content: center !important;
-        gap: 50px !important;
-        border-bottom: 2px solid #e0e0e0 !important;
-        padding-bottom: 15px !important;
+        align-items: stretch !important;
+        flex-wrap: nowrap !important;
+        gap: 12px !important;
+        border-bottom: none !important;
+        padding: 8px 0 24px 0 !important;
         width: 100% !important;
     }
+    /* 五个页签按内容宽度排成一行并整体居中 */
+    [data-testid="stRadioGroup"] > div {
+        flex: 0 0 auto !important;
+        min-width: 0 !important;
+        display: flex !important;
+    }
+    [data-testid="stRadioGroup"] [data-testid="stRadioOption"],
     div[role="radiogroup"] > label {
-        font-size: 1.5rem !important;
+        font-size: clamp(0.85rem, 1.15vw, 1.45rem) !important;
         font-weight: 900 !important;
-        color: #757575 !important;
+        color: #2e7d32 !important;
         cursor: pointer;
         margin: 0 !important;
-        padding: 0 !important;
+        padding: 12px 14px !important;
+        background: linear-gradient(135deg, #f1f8e9, #e8f5e9) !important;
+        border: 2px solid #c8e6c9 !important;
+        border-radius: 16px !important;
+        box-shadow: 0 4px 14px rgba(46, 125, 50, 0.10) !important;
+        transition: all 0.25s ease !important;
+        flex: 0 0 auto !important;
+        justify-content: center !important;
+        text-align: center !important;
+        white-space: nowrap !important;
     }
+    /* 确保卡片内文字同步缩放且不换行 */
+    [data-testid="stRadioOption"] p,
+    [data-testid="stRadioOption"] [data-testid="stMarkdownContainer"] {
+        font-size: clamp(0.85rem, 1.15vw, 1.45rem) !important;
+        font-weight: 900 !important;
+        line-height: 1.2 !important;
+        margin: 0 !important;
+        text-align: center !important;
+        white-space: nowrap !important;
+    }
+    @media (max-width: 1150px) {
+        [data-testid="stRadioGroup"] {
+            flex-wrap: wrap !important;
+        }
+        [data-testid="stRadioGroup"] > div {
+            flex: 0 0 auto !important;
+        }
+    }
+    [data-testid="stRadioOption"]:hover,
     div[role="radiogroup"] > label:hover {
-        color: #2e7d32 !important;
+        color: #1b5e20 !important;
+        border-color: #66bb6a !important;
+        transform: translateY(-4px);
+        box-shadow: 0 8px 22px rgba(46, 125, 50, 0.22) !important;
     }
-    div[role="radiogroup"] > label[data-checked="true"] {
-        color: #2e7d32 !important;
-        border-bottom: 4px solid #43a047 !important;
-        padding-bottom: 11px !important;
+    [data-testid="stRadioOption"][data-selected="true"],
+    [data-testid="stRadioOption"]:has(input:checked),
+    div[role="radiogroup"] > label[data-checked="true"],
+    div[role="radiogroup"] > label:has(input:checked) {
+        color: #ffffff !important;
+        background: linear-gradient(135deg, #43a047, #2e7d32) !important;
+        border-color: #1b5e20 !important;
+        box-shadow: 0 8px 24px rgba(46, 125, 50, 0.35) !important;
+    }
+    [data-testid="stRadioOption"][data-selected="true"] p,
+    [data-testid="stRadioOption"]:has(input:checked) p,
+    div[role="radiogroup"] > label[data-checked="true"] p,
+    div[role="radiogroup"] > label:has(input:checked) p {
+        color: #ffffff !important;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -129,16 +203,9 @@ with st.sidebar:
     st.markdown("### 🛠 参数配置中心")
     st.markdown("---")
     st.markdown("**📂 时序数据上传（CSV）**")
-    st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则使用模拟数据")
-    template_df = pd.DataFrame({
-        "hour": list(range(24)),
-        "pv": [0, 0, 0, 0, 0, 0, 10, 40, 120, 260, 420, 380, 320, 240, 140, 60, 20, 0, 0, 0, 0, 0, 0, 0],
-        "load": [200, 195, 190, 192, 198, 205, 220, 245, 270, 300, 340, 360, 350, 330, 310, 290, 270, 250, 240, 230,
-                 220, 215, 210, 205],
-        "emission_factor_ts": [0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52]
-    })
+    st.caption("格式：hour, pv, load, emission_factor_ts，共24行；不上传则默认使用内置样例数据")
     buf = BytesIO()
-    template_df.to_csv(buf, index=False, encoding="utf-8-sig")
+    SAMPLE_DF.to_csv(buf, index=False, encoding="utf-8-sig")
     buf.seek(0)
     st.download_button(
         label="📥 下载CSV模板",
@@ -186,28 +253,33 @@ with st.sidebar:
         price_peak = st.number_input("峰段电价 (元/kWh)", value=1.2, step=0.05)
         price_flat = st.number_input("平段电价 (元/kWh)", value=0.7, step=0.05)
         price_valley = st.number_input("谷段电价 (元/kWh)", value=0.3, step=0.05)
-        # 模拟数据模式下，提供一套默认分时碳强度
-        st.caption("👉 模拟模式将自动加载内置分时碳因子；上传CSV时使用文件内emission_factor_ts")
+        # 未上传CSV时，提供一套默认的内置分时碳强度
+        st.caption("👉 未上传CSV时默认使用内置样例分时碳因子；上传CSV时使用文件内emission_factor_ts")
 
     st.markdown("---")
     st.markdown("**🎯 优化目标权重**")
     carbon_weight = st.slider("降碳权重 (0=纯经济, 1=纯降碳)", 0.0, 1.0, 0.0, 0.05)
 
+    st.markdown("---")
+    st.markdown("**🤖 AI 助手设置（DeepSeek）**")
+    st.session_state.setdefault("ai_api_key", "")
+    st.session_state.setdefault("ai_base_url", "https://api.deepseek.com/v1")
+    st.session_state.setdefault("ai_model", "deepseek-chat")
+    st.text_input("DeepSeek API Key", type="password", key="ai_api_key", placeholder="sk-...")
+    with st.expander("高级设置", expanded=False):
+        st.text_input("API Base URL", key="ai_base_url")
+        st.text_input("模型名称", key="ai_model")
+    st.caption("Key 仅保存在当前会话内存；也可设置环境变量 DEEPSEEK_API_KEY。未配置时使用离线规则回答。")
+
 T = 24
 hours = np.arange(T)
-# 模拟数据模式，内置一套分时碳强度
+# 未上传真实数据时，默认使用内置样例数据（光伏出力随装机容量/效率等比缩放）
 if not use_real_data:
-    np.random.seed(42)
-    noise = np.random.normal(0, 0.05, T)
-    irradiance = 1000 * np.exp(-((hours - 12.5) ** 2) / (2 * 3.0 ** 2)) * (1 + noise)
-    irradiance = np.clip(irradiance, 0, 1000)
-    pv_forecast = pv_capacity * (irradiance / 1000.0) * pv_efficiency
-    load_base = 0.55 * pv_capacity
-    load_noise = np.random.normal(0, 0.02, T)
-    load_forecast = load_base * (1 + 0.3 * np.sin((hours - 8) * np.pi / 12)) * (1 + load_noise)
-    # 内置分时电网碳排放强度 单位 tCO2/MWh
-    emission_factor_ts = np.array([0.52,0.53,0.54,0.53,0.52,0.55,0.62,0.72,0.78,0.82,0.80,0.76,
-                                   0.74,0.75,0.77,0.81,0.84,0.86,0.83,0.78,0.70,0.61,0.54,0.52])
+    pv_forecast = SAMPLE_DF["pv"].values.astype(float) \
+                  * (pv_capacity / SAMPLE_PV_REF_CAPACITY) \
+                  * (pv_efficiency / SAMPLE_PV_REF_EFFICIENCY)
+    load_forecast = SAMPLE_DF["load"].values.astype(float)
+    emission_factor_ts = SAMPLE_DF["emission_factor_ts"].values.astype(float)
 
 price_buy = np.ones(T) * price_flat
 price_buy[0:7] = price_valley  # 0~6 深夜谷段
@@ -226,6 +298,37 @@ params = {
 baseline_grid_buy = np.maximum(0, load_forecast - pv_forecast)
 res = run_optimization(pv_forecast, load_forecast, price_buy, params)
 metrics = compute_metrics(res, pv_forecast, price_buy, params, baseline_grid_buy)
+irr_text = f"{metrics['irr'] * 100:.1f}%" if metrics.get('irr') is not None else "—"
+
+# ============ AI 助手上下文（供问答与诊断报告使用） ============
+ai_config = {
+    "api_key": st.session_state.get("ai_api_key", ""),
+    "base_url": st.session_state.get("ai_base_url", "https://api.deepseek.com/v1"),
+    "model": st.session_state.get("ai_model", "deepseek-chat"),
+}
+ai_ready = is_configured(ai_config)
+carbon_economy = metrics["annual_saving"] / metrics["co2_reduction"] if metrics["co2_reduction"] > 0 else 0
+ai_context = {
+    "data_source": "上传的真实时序 CSV" if use_real_data else "内置样例数据",
+    "pv_capacity_kw": pv_capacity,
+    "pv_efficiency": pv_efficiency,
+    "storage_kwh": storage_kwh,
+    "p_ch_max_kw": p_ch_max,
+    "p_dis_max_kw": p_dis_max,
+    "price_peak": price_peak,
+    "price_flat": price_flat,
+    "price_valley": price_valley,
+    "carbon_weight": carbon_weight,
+    "pv_daily_kwh": float(pv_forecast.sum()),
+    "load_daily_kwh": float(load_forecast.sum()),
+    "metrics": metrics,
+    "carbon_economy": carbon_economy,
+    "dispatch": {
+        "peak_demand_kw": float(res["peak_demand"]) if res is not None else None,
+        "daily_charge_kwh": float(res["charge"].sum()) if res is not None else None,
+        "daily_discharge_kwh": float(res["discharge"].sum()) if res is not None else None,
+    },
+}
 
 pio.templates.default = "plotly_white"
 layout_theme = dict(
@@ -272,28 +375,48 @@ fig3.update_layout(
     height=340, **layout_theme
 )
 
-st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>",
-            unsafe_allow_html=True)
-st.plotly_chart(fig3, use_container_width=True)
+# 🌱 碳排放时序图：基线（无储能）与优化后逐时碳排放对比
+fig_carbon = go.Figure()
+carbon_baseline = baseline_grid_buy * emission_factor_ts
+fig_carbon.add_trace(go.Scatter(
+    x=hours, y=carbon_baseline, name="基线碳排放 (无储能)", mode="lines",
+    line=dict(color='#b0bec5', width=2.5, dash='dash')))
+if res is not None:
+    carbon_opt = res["grid_buy"] * emission_factor_ts
+    fig_carbon.add_trace(go.Scatter(
+        x=hours, y=carbon_opt, name="优化后碳排放", mode="lines", fill='tozeroy',
+        line=dict(color='#2e7d32', width=3, shape='spline'),
+        fillcolor='rgba(46, 125, 50, 0.15)'))
+    fig_carbon.add_trace(go.Scatter(
+        x=hours, y=emission_factor_ts, name="分时碳因子", mode="lines", yaxis="y2",
+        line=dict(color='#ffa726', width=2, dash='dot')))
+fig_carbon.update_layout(
+    title="🌱 碳排放时序对比（逐时）",
+    xaxis_title="小时", yaxis_title="碳排放 (kgCO₂)",
+    yaxis2=dict(title="碳因子 (tCO₂/MWh)", overlaying='y', side='right', showgrid=False, color='#ffa726'),
+    height=360, **layout_theme
+)
 
 nav_selection = st.radio(
     "导航菜单",
-    ["📊 核心调度与效益", "🔍 多方案深度对比", "📉 敏感性边界分析", "📄 智能评估报告导出"],
+    ["📊 核心调度与效益", "🔍 多方案深度对比", "📉 敏感性边界分析", "📄 智能评估报告导出", "🤖 AI 智能助手"],
     horizontal=True,
     label_visibility="collapsed"
 )
 
 if nav_selection == "📊 核心调度与效益":
     st.markdown("### 📌 年度综合效益核算")
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     # 计算一个边际减排成本（多降一吨碳，需要多花多少钱）
     carbon_marginal_cost = (metrics['annual_saving'] / metrics['co2_reduction']) if metrics['co2_reduction'] > 0 else 0
     m1.metric("⚡ 光伏自用率", f"{metrics['self_use_rate'] * 100:.1f}%")
     m2.metric("🌱 年减碳量", f"{metrics['co2_reduction']:.1f} 吨")
     m3.metric("💰 年电费节省", f"{metrics['annual_saving'] / 10000:.2f} 万元")
     m4.metric("⏳ 静态回收期", f"{metrics['payback']:.1f} 年")
+    m5.metric("📊 内部收益率 (IRR)", irr_text,
+              help="按储能投资与10年净现金流测算的内部收益率，用于衡量项目自身盈利能力。")
     # 新增：高级投资指标
-    m5.metric("📈 减排经济性", f"{carbon_marginal_cost:.0f} 元/吨",
+    m6.metric("📈 减排经济性", f"{carbon_marginal_cost:.0f} 元/吨",
               help="每减少一吨碳排放对应的电费节省，该值越高说明降碳方案越具经济性。")
     st.markdown("<br>", unsafe_allow_html=True)
     col_chart1, col_chart2 = st.columns(2)
@@ -305,6 +428,13 @@ if nav_selection == "📊 核心调度与效益":
         st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>⚡ 逐时智能调度策略</h4>",
                     unsafe_allow_html=True)
         st.plotly_chart(fig2, use_container_width=True)
+    st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>🌱 碳排放时序对比 (24h)</h4>",
+                unsafe_allow_html=True)
+    st.plotly_chart(fig_carbon, use_container_width=True)
+    st.markdown("<h4 style='text-align: center; color: #2e7d32; margin-bottom: 0;'>📉 需量控制与削峰填谷</h4>",
+                unsafe_allow_html=True)
+    st.plotly_chart(fig3, use_container_width=True)
+    st.caption(f"当前数据源：{'上传的真实时序 CSV' if use_real_data else '内置样例数据（未上传 CSV 时默认使用）'}")
 
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("### 🔍 多配置方案测算对比")
@@ -411,7 +541,7 @@ elif nav_selection == "📄 智能评估报告导出":
         <table>
             <tr><th>光伏装机容量</th><td>{pv_capacity} kW</td><th>储能配置容量</th><td>{storage_kwh} kWh</td></tr>
             <tr><th>降碳权重设定</th><td>{carbon_weight}</td><th>碳核算方式</th><td>分时区域电网碳排放强度时序</td></tr>
-            <tr><th>数据源</th><td>{'上传自定义时序CSV' if use_real_data else '内置模拟时序数据'}</td><td></td><td></td></tr>
+            <tr><th>数据源</th><td>{'上传自定义时序CSV' if use_real_data else '内置样例时序数据'}</td><td></td><td></td></tr>
         </table>
         <h3>02. 节能减排核心指标 (年度)</h3>
         <table>
@@ -423,6 +553,7 @@ elif nav_selection == "📄 智能评估报告导出":
         <table>
             <tr><th>年电费节约</th><td class="highlight">{metrics['annual_saving'] / 10000:.2f} 万元</td></tr>
             <tr><th>静态投资回收期</th><td>{metrics['payback']:.1f} 年</td></tr>
+            <tr><th>内部收益率 (IRR)</th><td class="highlight">{irr_text}</td></tr>
             <tr><th>10年净现值 (NPV)</th><td>{metrics['npv'] / 10000:.2f} 万元</td></tr>
         </table>
         <p style="margin-top: 50px; text-align: center; color: #9e9e9e; font-size: 12px; border-top: 1px solid #eeeeee; padding-top: 20px;">
@@ -444,3 +575,60 @@ elif nav_selection == "📄 智能评估报告导出":
         st.info("💡 下载后双击文件即可在浏览器中打开，按 `Ctrl+P` 可直接另存为 PDF。")
     st.markdown("<br>### 👀 报告在线预览", unsafe_allow_html=True)
     components.html(report_html, height=500, scrolling=True)
+
+elif nav_selection == "🤖 AI 智能助手":
+    st.markdown("### 🤖 AI 智能助手")
+    if ai_ready:
+        st.success("已连接 DeepSeek，可进行智能问答与诊断报告生成。")
+    else:
+        st.info("未配置 DeepSeek API Key：当前使用离线规则回答。到左侧「AI 助手设置」填入 Key 即可启用大模型。")
+
+    st.markdown("#### 💬 智能问答")
+    st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
+
+    if "ai_messages" not in st.session_state:
+        st.session_state.ai_messages = []
+    for msg in st.session_state.ai_messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    quick_questions = [
+        "为什么我的 IRR 是这个水平？",
+        "怎么提高光伏自用率？",
+        "储能容量配多少更合适？",
+        "这份方案的主要风险是什么？",
+    ]
+    quick_rows = [st.columns(2), st.columns(2)]
+    quick_prompt = None
+    for idx, question in enumerate(quick_questions):
+        if quick_rows[idx // 2][idx % 2].button(question, key=f"ai_quick_{idx}", use_container_width=True):
+            quick_prompt = question
+
+    prompt = st.chat_input("问问 AI，例如：怎么提高 IRR？")
+    final_prompt = prompt or quick_prompt
+    if final_prompt:
+        st.session_state.ai_messages.append({"role": "user", "content": final_prompt})
+        with st.chat_message("user"):
+            st.markdown(final_prompt)
+        with st.chat_message("assistant"):
+            with st.spinner("AI 正在结合当前方案思考..."):
+                answer = answer_question(final_prompt, ai_context, st.session_state.ai_messages[:-1], ai_config)
+            st.markdown(answer)
+        st.session_state.ai_messages.append({"role": "assistant", "content": answer})
+        st.session_state.ai_messages = st.session_state.ai_messages[-20:]
+
+    st.markdown("---")
+    st.markdown("#### 📄 AI 诊断报告")
+    st.caption("基于当前参数与指标自动生成 Markdown 诊断报告，可下载留档。")
+    if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
+        with st.spinner("正在生成诊断报告..."):
+            st.session_state.ai_report = generate_report(ai_context, ai_config)
+
+    if st.session_state.get("ai_report"):
+        st.markdown(st.session_state.ai_report)
+        st.download_button(
+            "📥 下载 AI 报告 (Markdown)",
+            data=st.session_state.ai_report.encode("utf-8"),
+            file_name="AI诊断报告.md",
+            mime="text/markdown",
+        )

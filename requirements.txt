@@ -5,3 +5,4 @@ plotly
 cvxpy
 numpy_financial
 kaleido
+requests
