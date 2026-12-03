@@ -58,7 +58,7 @@ st.markdown("""
     }
     div[data-testid="stMetric"] {
         background-color: #ffffff !important;
-        padding: 20px !important;
+        padding: 18px !important;
         border-radius: 12px !important;
         box-shadow: 0 4px 15px rgba(46, 125, 50, 0.08) !important;
         border-top: 4px solid #4caf50 !important;
@@ -70,13 +70,13 @@ st.markdown("""
     }
     div[data-testid="stMetric"] label {
         color: #555555 !important;
-        font-size: 1rem !important;
+        font-size: clamp(0.78rem, 0.9vw, 0.95rem) !important;
         font-weight: bold !important;
     }
     div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
         color: #2e7d32 !important;
         font-weight: 900 !important;
-        font-size: 2.1rem !important;
+        font-size: clamp(1.35rem, 1.6vw, 2rem) !important;
     }
     [data-testid="stSidebar"] {
         background-color: #ffffff !important;
@@ -283,6 +283,7 @@ params = {
 baseline_grid_buy = np.maximum(0, load_forecast - pv_forecast)
 res = run_optimization(pv_forecast, load_forecast, price_buy, params)
 metrics = compute_metrics(res, pv_forecast, price_buy, params, baseline_grid_buy)
+irr_text = f"{metrics['irr'] * 100:.1f}%" if metrics.get('irr') is not None else "—"
 
 pio.templates.default = "plotly_white"
 layout_theme = dict(
@@ -360,15 +361,17 @@ nav_selection = st.radio(
 
 if nav_selection == "📊 核心调度与效益":
     st.markdown("### 📌 年度综合效益核算")
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     # 计算一个边际减排成本（多降一吨碳，需要多花多少钱）
     carbon_marginal_cost = (metrics['annual_saving'] / metrics['co2_reduction']) if metrics['co2_reduction'] > 0 else 0
     m1.metric("⚡ 光伏自用率", f"{metrics['self_use_rate'] * 100:.1f}%")
     m2.metric("🌱 年减碳量", f"{metrics['co2_reduction']:.1f} 吨")
     m3.metric("💰 年电费节省", f"{metrics['annual_saving'] / 10000:.2f} 万元")
     m4.metric("⏳ 静态回收期", f"{metrics['payback']:.1f} 年")
+    m5.metric("📊 内部收益率 (IRR)", irr_text,
+              help="按储能投资与10年净现金流测算的内部收益率，用于衡量项目自身盈利能力。")
     # 新增：高级投资指标
-    m5.metric("📈 减排经济性", f"{carbon_marginal_cost:.0f} 元/吨",
+    m6.metric("📈 减排经济性", f"{carbon_marginal_cost:.0f} 元/吨",
               help="每减少一吨碳排放对应的电费节省，该值越高说明降碳方案越具经济性。")
     st.markdown("<br>", unsafe_allow_html=True)
     col_chart1, col_chart2 = st.columns(2)
@@ -505,6 +508,7 @@ elif nav_selection == "📄 智能评估报告导出":
         <table>
             <tr><th>年电费节约</th><td class="highlight">{metrics['annual_saving'] / 10000:.2f} 万元</td></tr>
             <tr><th>静态投资回收期</th><td>{metrics['payback']:.1f} 年</td></tr>
+            <tr><th>内部收益率 (IRR)</th><td class="highlight">{irr_text}</td></tr>
             <tr><th>10年净现值 (NPV)</th><td>{metrics['npv'] / 10000:.2f} 万元</td></tr>
         </table>
         <p style="margin-top: 50px; text-align: center; color: #9e9e9e; font-size: 12px; border-top: 1px solid #eeeeee; padding-top: 20px;">
