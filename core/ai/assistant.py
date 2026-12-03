@@ -1,0 +1,231 @@
+"""AI 问答与诊断报告：优先调用大模型，未配置 Key 或调用失败时使用离线规则兜底。"""
+
+from .llm import chat_completion, is_configured
+from .rag import retrieve
+
+SYSTEM_PROMPT = (
+    "你是“光储荷协同智能调度系统”的能源经济分析助手，服务对象是零基础的园区能源管理者。\n"
+    "回答规则：\n"
+    "1. 只依据提供的“当前系统数据”和“知识库参考片段”回答，所有数字必须来自当前系统数据，不得编造。\n"
+    "2. 信息不足时明确说明无法确定，不要猜测。\n"
+    "3. 用简体中文，先给结论再解释，控制在 300 字以内，必要时分点。\n"
+    "4. 可以给出参数调整方向，但不要承诺具体收益。"
+)
+
+
+def _num(value, digits=1, unit="", na="—"):
+    """把可能为 None / NaN 的数值格式化为字符串。"""
+    if value is None:
+        return na
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return na
+    if value != value:  # NaN
+        return na
+    return f"{value:.{digits}f}{unit}"
+
+
+def _fmt_irr(metrics):
+    irr = (metrics or {}).get("irr")
+    return "—" if irr is None else _num(irr * 100, 1, "%")
+
+
+def build_context_text(context):
+    """把当前参数、指标、调度结果整理成可注入提示词的文本。"""
+    ctx = context or {}
+    m = ctx.get("metrics") or {}
+    d = ctx.get("dispatch") or {}
+    lines = [
+        f"数据源：{ctx.get('data_source', '—')}",
+        f"光伏装机：{ctx.get('pv_capacity_kw', '—')} kW；系统效率：{ctx.get('pv_efficiency', '—')}",
+        f"储能容量：{ctx.get('storage_kwh', '—')} kWh；充电功率上限 {ctx.get('p_ch_max_kw', '—')} kW；"
+        f"放电功率上限 {ctx.get('p_dis_max_kw', '—')} kW",
+        f"电价：峰段 {ctx.get('price_peak', '—')} 元/kWh，平段 {ctx.get('price_flat', '—')}，"
+        f"谷段 {ctx.get('price_valley', '—')}",
+        f"降碳权重：{ctx.get('carbon_weight', '—')}",
+        f"光伏日发电量：{_num(ctx.get('pv_daily_kwh'), 0, ' kWh')}；"
+        f"日负荷电量：{_num(ctx.get('load_daily_kwh'), 0, ' kWh')}",
+        f"光伏自用率：{_num((m.get('self_use_rate') or 0) * 100, 1, '%')}",
+        f"年电费节省：{_num((m.get('annual_saving') or 0) / 10000, 2, ' 万元')}",
+        f"年减少外购电量：{_num(m.get('annual_grid_reduction'), 0, ' kWh')}",
+        f"年减碳量：{_num(m.get('co2_reduction'), 1, ' 吨')}",
+        f"静态回收期：{_num(m.get('payback'), 1, ' 年')}",
+        f"10 年 NPV：{_num((m.get('npv') or 0) / 10000, 2, ' 万元')}",
+        f"IRR：{_fmt_irr(m)}",
+        f"减排经济性：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}",
+        f"最大需量：{_num(d.get('peak_demand_kw'), 1, ' kW')}",
+        f"日充电量：{_num(d.get('daily_charge_kwh'), 1, ' kWh')}；"
+        f"日放电量：{_num(d.get('daily_discharge_kwh'), 1, ' kWh')}",
+    ]
+    return "\n".join(lines)
+
+
+def _offline_answer(question, context, knowledge):
+    """未配置 Key 时的知识库 + 指标回答。"""
+    ctx = context or {}
+    m = ctx.get("metrics") or {}
+    lines = ["（当前未配置 API Key，以下为离线知识库回答）", ""]
+
+    if knowledge:
+        for item in knowledge:
+            lines.append(f"**{item['title']}**：{item['content']}")
+            lines.append("")
+    else:
+        lines.append("知识库中没有直接匹配的内容，可以换个问法，或配置 API Key 后获得完整分析。")
+        lines.append("")
+
+    lines.extend([
+        "**当前关键数据**",
+        f"- IRR：{_fmt_irr(m)}；静态回收期：{_num(m.get('payback'), 1, ' 年')}",
+        f"- 年电费节省：{_num((m.get('annual_saving') or 0) / 10000, 2, ' 万元')}；"
+        f"年减碳量：{_num(m.get('co2_reduction'), 1, ' 吨')}",
+        f"- 减排经济性：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}",
+        "",
+        "> 在左侧「AI 助手设置」填入 DeepSeek API Key 后，可获得结合当前参数与知识库的完整对话回答。",
+    ])
+    return "\n".join(lines)
+
+
+def answer_question(question, context, history=None, config=None):
+    """回答用户问题。优先大模型，失败时自动降级为离线回答。"""
+    knowledge = retrieve(question, top_k=3)
+    context_text = build_context_text(context)
+
+    if not is_configured(config):
+        return _offline_answer(question, context, knowledge)
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": "当前系统数据：\n" + context_text},
+    ]
+    if knowledge:
+        kb_text = "\n".join(f"[{item['title']}] {item['content']}" for item in knowledge)
+        messages.append({"role": "system", "content": "知识库参考片段：\n" + kb_text})
+
+    for msg in (history or [])[-6:]:
+        if msg.get("role") in ("user", "assistant") and msg.get("content"):
+            messages.append({"role": msg["role"], "content": msg["content"]})
+
+    messages.append({"role": "user", "content": question})
+
+    try:
+        return chat_completion(messages, config)
+    except Exception as exc:  # noqa: BLE001 - 任何失败都降级，保证页面可用
+        return _offline_answer(question, context, knowledge) + f"\n\n> 大模型调用失败：{exc}；已切换为离线回答。"
+
+
+def _suggestions(context):
+    """离线模式下基于指标给出 3 条可操作建议。"""
+    ctx = context or {}
+    m = ctx.get("metrics") or {}
+    irr = m.get("irr")
+    spread = float(ctx.get("price_peak", 0)) - float(ctx.get("price_valley", 0))
+    self_use = m.get("self_use_rate") or 0
+    weight = ctx.get("carbon_weight") or 0
+
+    tips = []
+    if irr is None:
+        tips.append("当前无法计算 IRR，请先确认储能容量大于 0，且项目有正的年度净收益。")
+    elif irr < 0.08:
+        tips.append("IRR 偏低：可尝试调小储能容量以降低初始投入，或选择峰谷价差更大的电价场景。")
+    elif irr > 0.2:
+        tips.append("IRR 表现较好：可保持当前配置，同时关注电池衰减与运维成本变化。")
+    else:
+        tips.append("IRR 处于中等水平：可小幅调整储能容量与充放电功率，寻找更优组合。")
+
+    if spread < 0.6:
+        tips.append("峰谷价差较小，套利空间有限；如可执行分时电价，优先拉大峰段与谷段价差。")
+    if self_use < 0.7:
+        tips.append("光伏自用率不高：可适当增加储能容量，或调整策略让余电优先本地消纳。")
+    if weight == 0:
+        tips.append("降碳权重为 0：可尝试调到 0.2~0.5，观察减碳量与成本的变化。")
+    if len(tips) < 3:
+        tips.append("检查充放电功率上限是否足够；功率过小会限制峰谷套利能力。")
+    return tips[:3]
+
+
+def _offline_report(context):
+    ctx = context or {}
+    m = ctx.get("metrics") or {}
+    d = ctx.get("dispatch") or {}
+    irr_txt = _fmt_irr(m)
+    tips = _suggestions(ctx)
+
+    findings = []
+    if (m.get("self_use_rate") or 0) >= 0.8:
+        findings.append("光伏自用率较高，说明发电大部分被本地消纳。")
+    else:
+        findings.append("光伏自用率偏低，中午富余电量仍有利用空间。")
+    if (m.get("co2_reduction") or 0) > 0:
+        findings.append(f"按分时碳因子核算，每年约减少 {_num(m.get('co2_reduction'), 1)} 吨碳排放。")
+    if (m.get("payback") or 999) <= 6:
+        findings.append("静态回收期较短，投资回收压力不大。")
+    else:
+        findings.append("静态回收期偏长，需关注电价政策与储能成本变化。")
+
+    lines = [
+        "## 光储荷协同优化 · AI 诊断报告",
+        "",
+        "> 当前未配置 DeepSeek API Key，以下为基于系统指标的离线规则诊断；配置 Key 后可生成更完整的 AI 报告。",
+        "",
+        "### 一、方案概况",
+        f"- 数据源：{ctx.get('data_source', '—')}",
+        f"- 储能：{ctx.get('storage_kwh', '—')} kWh，充放电功率上限 "
+        f"{ctx.get('p_ch_max_kw', '—')} kW / {ctx.get('p_dis_max_kw', '—')} kW",
+        f"- 电价：峰 {ctx.get('price_peak', '—')} 元/kWh，平 {ctx.get('price_flat', '—')}，"
+        f"谷 {ctx.get('price_valley', '—')}",
+        f"- 降碳权重：{ctx.get('carbon_weight', '—')}",
+        "",
+        "### 二、核心指标解读",
+        f"- **IRR（内部收益率）**：{irr_txt}，衡量项目自身盈利能力。",
+        f"- **静态回收期**：{_num(m.get('payback'), 1, ' 年')}；"
+        f"**10 年 NPV**：{_num((m.get('npv') or 0) / 10000, 2, ' 万元')}。",
+        f"- **年电费节省**：{_num((m.get('annual_saving') or 0) / 10000, 2, ' 万元')}；"
+        f"**年减碳量**：{_num(m.get('co2_reduction'), 1, ' 吨')}。",
+        f"- **减排经济性**：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}；"
+        f"**光伏自用率**：{_num((m.get('self_use_rate') or 0) * 100, 1, '%')}。",
+        "",
+        "### 三、主要发现",
+    ]
+    lines.extend(f"- {item}" for item in findings)
+    lines.extend(["", "### 四、优化建议"])
+    lines.extend(f"{i}. {tip}" for i, tip in enumerate(tips, 1))
+    lines.extend([
+        "",
+        "### 五、风险提示",
+        "- 结果基于当前 24 小时数据与固定投资假设（1000 元/kWh、寿命 10 年、年运维 2%、折现率 6%），"
+        "实际项目需结合真实造价、电价政策与设备衰减复核。",
+        f"- 当前最大需量为 {_num(d.get('peak_demand_kw'), 1, ' kW')}，"
+        "需量电费与变压器容量约束可能进一步影响实际收益。",
+    ])
+    return "\n".join(lines)
+
+
+def generate_report(context, config=None):
+    """生成 Markdown 诊断报告；优先大模型，失败时使用离线规则报告。"""
+    if not is_configured(config):
+        return _offline_report(context)
+
+    context_text = build_context_text(context)
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是光储荷协同调度系统的能源经济分析师。请基于“当前系统数据”生成一份 Markdown 诊断报告，"
+                "读者是零基础的园区能源管理者。要求：\n"
+                "1. 只使用给出的数据，不得编造数字，缺失数据用“—”表示。\n"
+                "2. 结构固定为：## 一、方案概况；## 二、核心指标解读；## 三、主要发现；"
+                "## 四、优化建议；## 五、风险提示。\n"
+                "3. 优化建议给出 3 条具体、可操作的参数调整方向（储能容量、电价、光伏、降碳权重等），"
+                "说明预期影响但不承诺收益。\n"
+                "4. 全文 400~600 字，简体中文，表达清晰。"
+            ),
+        },
+        {"role": "user", "content": "当前系统数据：\n" + context_text},
+    ]
+
+    try:
+        return chat_completion(messages, config, temperature=0.4)
+    except Exception as exc:  # noqa: BLE001
+        return _offline_report(context) + f"\n\n> 大模型调用失败：{exc}；以上为离线规则报告。"
