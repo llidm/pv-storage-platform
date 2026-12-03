@@ -98,38 +98,95 @@ st.markdown("""
         transform: scale(1.02);
         box-shadow: 0 6px 15px rgba(46, 125, 50, 0.5) !important;
     }
-    [data-testid="stRadio"] label > div:first-child {
+    /* 隐藏单选框圆点 */
+    [data-testid="stRadio"] label > div:first-child,
+    [data-testid="stRadioGroup"] [data-testid="stRadioOption"] > div > div:first-child {
         display: none !important;
+    }
+    /* 让导航容器占满内容区宽度，实现整体居中 */
+    [data-testid="stElementContainer"]:has([data-testid="stRadio"]) {
+        width: 100% !important;
+        display: flex !important;
+        justify-content: center !important;
     }
     [data-testid="stRadio"] {
         display: flex !important;
         justify-content: center !important;
         width: 100% !important;
-        margin-top: 20px !important;
+        margin-top: 24px !important;
     }
+    [data-testid="stRadioGroup"],
     div[role="radiogroup"] {
         display: flex !important;
         justify-content: center !important;
-        gap: 50px !important;
-        border-bottom: 2px solid #e0e0e0 !important;
-        padding-bottom: 15px !important;
+        align-items: stretch !important;
+        flex-wrap: nowrap !important;
+        gap: 12px !important;
+        border-bottom: none !important;
+        padding: 8px 0 24px 0 !important;
         width: 100% !important;
     }
+    /* 四个卡片等宽铺满，整体居中 */
+    [data-testid="stRadioGroup"] > div {
+        flex: 1 1 0 !important;
+        min-width: 0 !important;
+        display: flex !important;
+    }
+    [data-testid="stRadioGroup"] [data-testid="stRadioOption"],
     div[role="radiogroup"] > label {
-        font-size: 1.5rem !important;
+        font-size: clamp(1rem, 1.3vw, 1.6rem) !important;
         font-weight: 900 !important;
-        color: #757575 !important;
+        color: #2e7d32 !important;
         cursor: pointer;
         margin: 0 !important;
-        padding: 0 !important;
+        padding: 14px 12px !important;
+        background: linear-gradient(135deg, #f1f8e9, #e8f5e9) !important;
+        border: 2px solid #c8e6c9 !important;
+        border-radius: 16px !important;
+        box-shadow: 0 4px 14px rgba(46, 125, 50, 0.10) !important;
+        transition: all 0.25s ease !important;
+        flex: 1 1 auto !important;
+        justify-content: center !important;
+        white-space: nowrap !important;
     }
+    /* 确保卡片内文字同步放大 */
+    [data-testid="stRadioOption"] p,
+    [data-testid="stRadioOption"] [data-testid="stMarkdownContainer"] {
+        font-size: clamp(1rem, 1.3vw, 1.6rem) !important;
+        font-weight: 900 !important;
+        line-height: 1.2 !important;
+        margin: 0 !important;
+        white-space: nowrap !important;
+    }
+    @media (max-width: 1100px) {
+        [data-testid="stRadioGroup"] {
+            flex-wrap: wrap !important;
+        }
+        [data-testid="stRadioGroup"] > div {
+            flex: 0 1 auto !important;
+        }
+    }
+    [data-testid="stRadioOption"]:hover,
     div[role="radiogroup"] > label:hover {
-        color: #2e7d32 !important;
+        color: #1b5e20 !important;
+        border-color: #66bb6a !important;
+        transform: translateY(-4px);
+        box-shadow: 0 8px 22px rgba(46, 125, 50, 0.22) !important;
     }
-    div[role="radiogroup"] > label[data-checked="true"] {
-        color: #2e7d32 !important;
-        border-bottom: 4px solid #43a047 !important;
-        padding-bottom: 11px !important;
+    [data-testid="stRadioOption"][data-selected="true"],
+    [data-testid="stRadioOption"]:has(input:checked),
+    div[role="radiogroup"] > label[data-checked="true"],
+    div[role="radiogroup"] > label:has(input:checked) {
+        color: #ffffff !important;
+        background: linear-gradient(135deg, #43a047, #2e7d32) !important;
+        border-color: #1b5e20 !important;
+        box-shadow: 0 8px 24px rgba(46, 125, 50, 0.35) !important;
+    }
+    [data-testid="stRadioOption"][data-selected="true"] p,
+    [data-testid="stRadioOption"]:has(input:checked) p,
+    div[role="radiogroup"] > label[data-checked="true"] p,
+    div[role="radiogroup"] > label:has(input:checked) p {
+        color: #ffffff !important;
     }
 </style>
 """, unsafe_allow_html=True)
