@@ -11,6 +11,11 @@ from core.ai.assistant import answer_question, generate_report
 from core.ai.llm import is_configured
 from core.ai.tuner import parse_instruction
 from io import BytesIO
+import os
+import requests
+
+# 后端服务地址（可用环境变量 PV_API_URL 覆盖）
+API_BASE = os.getenv("PV_API_URL", "http://127.0.0.1:8000")
 
 # 自然语言调参：业务参数 -> 侧边栏控件 key
 PARAM_KEY_MAP = {
@@ -336,8 +341,44 @@ params = {
 }
 
 baseline_grid_buy = np.maximum(0, load_forecast - pv_forecast)
-res = run_optimization(pv_forecast, load_forecast, price_buy, params)
-metrics = compute_metrics(res, pv_forecast, price_buy, params, baseline_grid_buy)
+
+# ============ 优先调用 FastAPI 后端计算；后端不可用时回退本地计算 ============
+api_used = False
+api_error = ""
+try:
+    api_resp = requests.post(
+        f"{API_BASE}/api/optimize",
+        json={
+            "pv": pv_forecast.tolist(),
+            "load": load_forecast.tolist(),
+            "price_buy": price_buy.tolist(),
+            "emission_factor_ts": emission_factor_ts.tolist(),
+            "params": {
+                "storage_kwh": float(storage_kwh),
+                "p_ch_max": float(p_ch_max),
+                "p_dis_max": float(p_dis_max),
+                "carbon_weight": float(carbon_weight),
+            },
+        },
+        timeout=20,
+    )
+    api_resp.raise_for_status()
+    payload = api_resp.json()
+    flow = payload["dispatch"]
+    res = {
+        "grid_buy": np.asarray(flow["grid_buy"], dtype=float),
+        "charge": np.asarray(flow["charge"], dtype=float),
+        "discharge": np.asarray(flow["discharge"], dtype=float),
+        "soc": np.asarray(flow["soc"], dtype=float),
+        "pv_self": np.asarray(flow["pv_self"], dtype=float),
+        "peak_demand": float(flow["peak_demand"]),
+    }
+    metrics = payload["metrics"]
+    api_used = True
+except Exception as exc:
+    api_error = str(exc)[:120]
+    res = run_optimization(pv_forecast, load_forecast, price_buy, params)
+    metrics = compute_metrics(res, pv_forecast, price_buy, params, baseline_grid_buy)
 irr_text = f"{metrics['irr'] * 100:.1f}%" if metrics.get('irr') is not None else "—"
 
 # ============ AI 助手上下文（供问答与诊断报告使用） ============
@@ -475,26 +516,108 @@ if nav_selection == "📊 核心调度与效益":
                 unsafe_allow_html=True)
     st.plotly_chart(fig3, use_container_width=True)
     st.caption(f"当前数据源：{'上传的真实时序 CSV' if use_real_data else '内置样例数据（未上传 CSV 时默认使用）'}")
+    if api_used:
+        st.caption(f"🧮 计算服务：FastAPI 后端已连接（{API_BASE}）")
+    else:
+        st.info("后端服务未连接，已自动回退本地计算。启动命令：uvicorn backend.main:app --port 8000")
+
+    st.markdown("**🗂 方案入库与历史记录**")
+    save_col, info_col = st.columns([1, 3])
+    with save_col:
+        if st.button("💾 保存当前方案", key="save_scenario"):
+            try:
+                save_resp = requests.post(
+                    f"{API_BASE}/api/scenarios",
+                    json={
+                        "name": f"{'上传数据' if use_real_data else '样例数据'} · {storage_kwh:.0f} kWh",
+                        "params": {key: float(value) for key, value in params.items()
+                                   if key != "emission_factor_ts"},
+                        "metrics": {key: (None if value is None else float(value))
+                                    for key, value in metrics.items()},
+                    },
+                    timeout=10,
+                )
+                save_resp.raise_for_status()
+                st.success(f"已保存到 SQLite，方案 ID：{save_resp.json()['id']}")
+            except Exception:
+                st.error("保存失败：请先启动 FastAPI 后端服务")
+    with info_col:
+        st.caption(f"存储位置：backend/pv_storage.db ｜ 接口文档：{API_BASE}/docs")
+
+    with st.expander("查看历史方案（最近 10 条）", expanded=False):
+        try:
+            history = requests.get(f"{API_BASE}/api/scenarios",
+                                   params={"limit": 10}, timeout=8).json()
+            if history:
+                history_df = pd.DataFrame(history).rename(columns={
+                    "id": "ID", "name": "方案名称", "created_at": "保存时间",
+                    "storage_kwh": "储能(kWh)", "carbon_weight": "降碳权重",
+                    "irr": "IRR", "annual_saving": "年节省(元)",
+                    "co2_reduction": "年减碳(吨)", "payback": "回收期(年)",
+                })
+                history_df["IRR"] = history_df["IRR"].apply(
+                    lambda value: f"{value * 100:.1f}%" if value is not None else "—")
+                st.dataframe(history_df, use_container_width=True, hide_index=True)
+            else:
+                st.caption("暂无历史记录，点击上方「保存当前方案」即可入库。")
+        except Exception:
+            st.caption("后端未启动，历史记录不可用。启动：uvicorn backend.main:app --port 8000")
 
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("**🔍 多配置方案测算对比**")
     st.info("系统自动测算 100kWh / 200kWh / 300kWh 三种储能配置的经济与减排效益。")
     compare_results = []
-    for cap in [100, 200, 300]:
-        temp_params = params.copy()
-        temp_params["storage_kwh"] = cap
-        res_temp = run_optimization(pv_forecast, load_forecast, price_buy, temp_params)
-        if res_temp is not None:
-            m_temp = compute_metrics(res_temp, pv_forecast, price_buy, temp_params, baseline_grid_buy)
+    compare_api_used = False
+    try:
+        compare_resp = requests.post(
+            f"{API_BASE}/api/compare",
+            json={
+                "pv": pv_forecast.tolist(),
+                "load": load_forecast.tolist(),
+                "price_buy": price_buy.tolist(),
+                "emission_factor_ts": emission_factor_ts.tolist(),
+                "params": {
+                    "storage_kwh": float(storage_kwh),
+                    "p_ch_max": float(p_ch_max),
+                    "p_dis_max": float(p_dis_max),
+                    "carbon_weight": float(carbon_weight),
+                },
+                "storage_caps": [100, 200, 300],
+            },
+            timeout=40,
+        )
+        compare_resp.raise_for_status()
+        for item in compare_resp.json()["results"]:
+            m_temp = item["metrics"]
+            if m_temp is None:
+                continue
+            cap = item["storage_kwh"]
             compare_results.append({
-                "储能容量": f"{cap} kWh",
+                "储能容量": f"{cap:.0f} kWh",
                 "光伏自用率": f"{m_temp['self_use_rate'] * 100:.1f}%",
                 "年减碳量": f"{m_temp['co2_reduction']:.1f} 吨",
                 "年电费节省": f"{m_temp['annual_saving'] / 10000:.2f} 万元",
                 "静态回收期": f"{m_temp['payback']:.1f} 年"
             })
+        compare_api_used = True
+    except Exception:
+        for cap in [100, 200, 300]:
+            temp_params = params.copy()
+            temp_params["storage_kwh"] = cap
+            res_temp = run_optimization(pv_forecast, load_forecast, price_buy, temp_params)
+            if res_temp is not None:
+                m_temp = compute_metrics(res_temp, pv_forecast, price_buy, temp_params, baseline_grid_buy)
+                compare_results.append({
+                    "储能容量": f"{cap} kWh",
+                    "光伏自用率": f"{m_temp['self_use_rate'] * 100:.1f}%",
+                    "年减碳量": f"{m_temp['co2_reduction']:.1f} 吨",
+                    "年电费节省": f"{m_temp['annual_saving'] / 10000:.2f} 万元",
+                    "静态回收期": f"{m_temp['payback']:.1f} 年"
+                })
     df_compare = pd.DataFrame(compare_results)
     st.dataframe(df_compare, use_container_width=True, hide_index=True)
+    st.caption("🧮 计算来源：FastAPI 后端" if compare_api_used
+               else "后端未连接，当前使用本地计算")
     fig_compare = go.Figure()
     fig_compare.add_trace(
         go.Bar(x=df_compare["储能容量"], y=[float(x.split()[0]) for x in df_compare["年减碳量"]], name="年减碳量 (吨)",
@@ -518,22 +641,55 @@ elif nav_selection == "📉 敏感性边界分析":
     st.info("系统测算当电价在 ±20% 范围波动时，项目经济性的边界与抗风险能力。")
     price_factors = [0.8, 0.9, 1.0, 1.1, 1.2]
     sensitivity_results = []
-    for factor in price_factors:
-        price_buy_sens = price_buy * factor
-        baseline_cost_sens = (baseline_grid_buy * price_buy_sens).sum()
-        res_sens = run_optimization(pv_forecast, load_forecast, price_buy_sens, params)
-        if res_sens is not None:
-            daily_cost = (res_sens["grid_buy"] * price_buy_sens).sum()
-            annual_saving = max(0, (baseline_cost_sens - daily_cost)) * 365
-            capex = params["storage_kwh"] * 1000
-            net_cashflow = annual_saving - capex * 0.02
-            payback = capex / net_cashflow if net_cashflow > 0 else 999
+    sensitivity_api_used = False
+    try:
+        sensitivity_resp = requests.post(
+            f"{API_BASE}/api/sensitivity",
+            json={
+                "pv": pv_forecast.tolist(),
+                "load": load_forecast.tolist(),
+                "price_buy": price_buy.tolist(),
+                "emission_factor_ts": emission_factor_ts.tolist(),
+                "params": {
+                    "storage_kwh": float(storage_kwh),
+                    "p_ch_max": float(p_ch_max),
+                    "p_dis_max": float(p_dis_max),
+                    "carbon_weight": float(carbon_weight),
+                },
+                "price_factors": price_factors,
+            },
+            timeout=40,
+        )
+        sensitivity_resp.raise_for_status()
+        for item in sensitivity_resp.json()["results"]:
+            if item["annual_saving"] is None:
+                continue
+            factor = item["factor"]
             sensitivity_results.append({
-                "电价情景": f"{int((factor - 1) * 100)}%" if factor != 1.0 else "基准",
-                "年电费节省 (万元)": annual_saving / 10000,
-                "静态回收期 (年)": payback
+                "电价情景": f"{round((factor - 1) * 100)}%" if factor != 1.0 else "基准",
+                "年电费节省 (万元)": item["annual_saving"] / 10000,
+                "静态回收期 (年)": item["payback"]
             })
+        sensitivity_api_used = True
+    except Exception:
+        for factor in price_factors:
+            price_buy_sens = price_buy * factor
+            baseline_cost_sens = (baseline_grid_buy * price_buy_sens).sum()
+            res_sens = run_optimization(pv_forecast, load_forecast, price_buy_sens, params)
+            if res_sens is not None:
+                daily_cost = (res_sens["grid_buy"] * price_buy_sens).sum()
+                annual_saving = max(0, (baseline_cost_sens - daily_cost)) * 365
+                capex = params["storage_kwh"] * 1000
+                net_cashflow = annual_saving - capex * 0.02
+                payback = capex / net_cashflow if net_cashflow > 0 else 999
+                sensitivity_results.append({
+                    "电价情景": f"{round((factor - 1) * 100)}%" if factor != 1.0 else "基准",
+                    "年电费节省 (万元)": annual_saving / 10000,
+                    "静态回收期 (年)": payback
+                })
     df_sens = pd.DataFrame(sensitivity_results)
+    st.caption("🧮 计算来源：FastAPI 后端" if sensitivity_api_used
+               else "后端未连接，当前使用本地计算")
     fig_sens = go.Figure()
     fig_sens.add_trace(
         go.Bar(x=df_sens["电价情景"], y=df_sens["年电费节省 (万元)"], name="年电费节省 (万元)", marker_color='#81c784',
