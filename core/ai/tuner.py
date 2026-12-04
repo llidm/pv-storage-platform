@@ -1,6 +1,9 @@
-"""自然语言调参：把中文指令解析成参数更新（规则解析，离线可用）。"""
+"""自然语言调参：优先由大模型解析，未配置或失败时回退到规则解析。"""
 
+import json
 import re
+
+from .llm import chat_completion, is_configured
 
 # 参数元信息：名称 -> (中文标签, 最小值, 最大值, 单位, 小数位)
 PARAM_META = {
@@ -93,16 +96,102 @@ def parse_instruction(text, current=None):
     if not updates:
         return {}, []
 
+    return _apply_and_notes(updates, current)
+
+
+def _apply_and_notes(updates, current):
+    """夹紧取值范围并生成中文变更说明。"""
     notes = []
     for name, value in list(updates.items()):
         value = _clamp(name, value)
         updates[name] = value
         label, _, _, unit, digits = PARAM_META[name]
+        suffix = f" {unit}" if unit else ""
         old = current.get(name)
         if old is None:
-            notes.append(f"{label}设为 {value:.{digits}f}{(' ' + unit) if unit else ''}")
+            notes.append(f"{label}设为 {value:.{digits}f}{suffix}")
         else:
-            notes.append(
-                f"{label}：{float(old):.{digits}f} → {value:.{digits}f}{(' ' + unit) if unit else ''}"
-            )
+            notes.append(f"{label}：{float(old):.{digits}f} → {value:.{digits}f}{suffix}")
     return updates, notes
+
+
+def _extract_json(text):
+    """从模型输出中提取 JSON 对象，兼容 Markdown 代码块和前后多余文字。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _llm_messages(text, current):
+    """构造参数解析提示词：限定参数白名单、取值范围和输出格式。"""
+    spec_lines = []
+    for name, (label, low, high, unit, _) in PARAM_META.items():
+        unit_text = f"，单位 {unit}" if unit else ""
+        spec_lines.append(f"- {name}（{label}）：{low}~{high}{unit_text}")
+    current_lines = [
+        f"- {name}（{PARAM_META[name][0]}）：{current[name]}"
+        for name in PARAM_META if name in current
+    ]
+    system = (
+        "你是“光储荷协同调度系统”的参数解析器。把用户的中文指令解析成参数更新，"
+        "只输出 JSON，不要输出解释、Markdown 代码块或多余文字。\n\n"
+        "允许的参数（参数名（中文名）：取值范围）：\n"
+        + "\n".join(spec_lines)
+        + "\n\n输出格式：\n"
+        '{"updates": {"参数名": 数值}, "notes": "一句话说明"}\n\n'
+        "规则：\n"
+        "1. 只允许使用上面的参数名，不得编造。\n"
+        "2. 未提到任何可调参数时输出 {\"updates\": {}, \"notes\": \"未识别到参数\"}。\n"
+        "3. 数值写纯数字，不带单位；百分数效率转为 0~1 的小数。\n"
+        "4. 只修改用户明确提到的参数。\n"
+        "5. 相对表述（如“更降碳”“峰谷价差拉大”“提高到”）结合当前参数换算成具体数值。\n"
+    )
+    user = "当前参数：\n" + ("\n".join(current_lines) or "（无）") + "\n\n用户指令：" + text
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def parse_instruction_llm(text, current=None, config=None):
+    """优先用大模型解析指令；未配置、调用失败或输出无效时返回 None，由调用方回退。"""
+    text = (text or "").strip()
+    if not text or not is_configured(config):
+        return None
+
+    current = current or {}
+    try:
+        raw = chat_completion(_llm_messages(text, current), config, temperature=0, timeout=30)
+    except Exception:  # noqa: BLE001 - 任何失败都由调用方回退到规则解析
+        return None
+
+    data = _extract_json(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("updates"), dict):
+        return None
+
+    updates = {}
+    for name, value in data["updates"].items():
+        if name not in PARAM_META or isinstance(value, bool):
+            continue
+        try:
+            updates[name] = float(value)
+        except (TypeError, ValueError):
+            continue
+
+    if not updates:
+        return None
+    return _apply_and_notes(updates, current)

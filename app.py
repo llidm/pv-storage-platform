@@ -9,7 +9,7 @@ from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from core.ai.assistant import answer_question, generate_report
 from core.ai.llm import is_configured
-from core.ai.tuner import parse_instruction
+from core.ai.tuner import parse_instruction, parse_instruction_llm
 from core.storage import backend_label, list_scenarios, save_scenario
 from core.auth import (
     authenticate_user,
@@ -851,7 +851,8 @@ elif nav_selection == "🤖 AI 智能助手":
         st.info("未配置 DeepSeek API Key：当前使用离线规则回答。到左侧「AI 助手设置」填入 Key 即可启用大模型。")
 
     st.markdown("**🛠 自然语言调参**")
-    st.caption("用一句话修改参数并自动重算，例如：帮我把储能降到 150 度、峰谷价差拉大。")
+    st.caption("用一句话修改参数并自动重算，例如：帮我把储能降到 150 度、峰谷价差拉大。"
+               "已配置 Key 时由大模型解析，否则使用离线规则。")
     current_params = {
         "storage_kwh": storage_kwh,
         "p_ch_max": p_ch_max,
@@ -866,7 +867,16 @@ elif nav_selection == "🤖 AI 智能助手":
     command = st.text_input("调参指令", key="nl_param_command",
                             placeholder="例如：储能降到 150 度，峰谷价差拉大")
     if st.button("✅ 应用到侧边栏并重算", key="nl_apply_btn"):
-        updates, notes = parse_instruction(command, current_params)
+        updates, notes, parser = {}, [], "离线规则解析"
+        llm_result = None
+        if ai_ready and command.strip():
+            with st.spinner("大模型正在解析指令..."):
+                llm_result = parse_instruction_llm(command, current_params, ai_config)
+        if llm_result:
+            updates, notes = llm_result
+            parser = "大模型解析"
+        else:
+            updates, notes = parse_instruction(command, current_params)
         if use_real_data:
             dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
             for key in dropped:
@@ -880,10 +890,13 @@ elif nav_selection == "🤖 AI 智能助手":
                 PARAM_KEY_MAP[key]: value for key, value in updates.items()
             }
             st.session_state["param_apply_notes"] = notes
+            st.session_state["param_parser"] = parser
             st.rerun()
 
     if st.session_state.get("param_apply_notes"):
         st.success("已应用：" + "；".join(st.session_state["param_apply_notes"]))
+        if st.session_state.get("param_parser"):
+            st.caption(f"解析方式：{st.session_state['param_parser']}")
 
     st.markdown("**💬 智能问答**")
     st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
