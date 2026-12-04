@@ -9,7 +9,7 @@ from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from core.ai.assistant import answer_question, explain_schedule, extract_actions, generate_report
 from core.ai.llm import is_configured
-from core.ai.tuner import parse_instruction, parse_instruction_llm
+from core.ai.tuner import PARAM_META, parse_instruction, parse_instruction_llm
 from core.storage import backend_label, list_scenarios, save_scenario
 from core.auth import (
     authenticate_user,
@@ -47,6 +47,12 @@ PARAM_KEY_MAP = {
     "price_valley": "cfg_price_valley",
     "carbon_weight": "cfg_carbon_weight",
 }
+
+
+def _fill_nl_command(text):
+    """快捷示例：填入指令并标记自动解析。"""
+    st.session_state["nl_param_command"] = text
+    st.session_state["nl_auto_submit"] = True
 
 
 # ============ 内置样例数据（未上传CSV时的默认数据源） ============
@@ -880,20 +886,6 @@ elif nav_selection == "🤖 AI 智能助手":
         st.info("未检测到大模型配置：当前使用离线规则回答。云端接口请在左侧填入 API Key；"
                 "本地 Ollama 只需把 Base URL 改为 http://localhost:11434/v1，Key 可留空。")
 
-    st.markdown("**🔎 解读优化结果**")
-    st.caption("把当前方案的成本、碳排放、逐时充放电与 SOC 交给大模型，用通俗语言解读调度逻辑。")
-    if st.button("🧠 解读当前方案", type="primary", key="ai_explain_btn"):
-        with st.spinner("AI 正在解读调度方案..."):
-            st.session_state.ai_explain = explain_schedule(ai_context, ai_config)
-
-    if st.session_state.get("ai_explain"):
-        st.markdown(st.session_state.ai_explain)
-        st.caption("AI 仅做解读，不会修改任何优化参数。")
-
-    st.markdown("---")
-    st.markdown("**🛠 参数调整建议（只读）**")
-    st.caption("用一句话描述想调整的参数，AI 只给出建议值，不会修改底层优化参数；"
-               "请按建议在左侧「参数配置中心」手动调整，再点击执行优化。")
     current_params = {
         "storage_kwh": storage_kwh,
         "p_ch_max": p_ch_max,
@@ -905,114 +897,182 @@ elif nav_selection == "🤖 AI 智能助手":
         "price_valley": price_valley,
         "carbon_weight": carbon_weight,
     }
-    command = st.text_input("参数调整咨询", key="nl_param_command",
-                            placeholder="例如：储能降到 150 度，峰谷价差拉大")
-    if st.button("💡 生成调整建议", key="nl_suggest_btn"):
-        updates, notes, parser = {}, [], "离线规则解析"
-        llm_result = None
-        if ai_ready and command.strip():
-            with st.spinner("大模型正在解析..."):
-                llm_result = parse_instruction_llm(command, current_params, ai_config)
-        if llm_result:
-            updates, notes = llm_result
-            parser = "大模型解析"
-        else:
-            updates, notes = parse_instruction(command, current_params)
-        if use_real_data:
-            dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
-            for key in dropped:
-                updates.pop(key, None)
-            if dropped:
-                notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
-        if not updates:
-            st.session_state.pop("param_suggestions", None)
-            st.warning("没有识别到可调整的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
-        else:
-            st.session_state["param_suggestions"] = {"notes": notes, "parser": parser}
 
-    suggestion = st.session_state.get("param_suggestions")
-    if suggestion:
-        st.info("参考建议（不会自动应用）：" + "；".join(suggestion["notes"]))
-        st.caption(f"解析方式：{suggestion['parser']}。请在左侧手动修改后重新执行优化。")
+    tab_explain, tab_tune, tab_chat, tab_report = st.tabs(
+        ["🔎 方案解读", "🛠 自然语言调参", "💬 智能问答", "📄 诊断报告"]
+    )
 
-    st.markdown("---")
-    st.markdown("**💬 智能问答**")
-    st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
+    with tab_explain:
+        st.caption("把当前方案的成本、碳排放、逐时充放电与 SOC 交给大模型，用通俗语言解读调度逻辑。")
+        if st.button("🧠 解读当前方案", type="primary", key="ai_explain_btn"):
+            with st.spinner("AI 正在解读调度方案..."):
+                st.session_state.ai_explain = explain_schedule(ai_context, ai_config)
+        if st.session_state.get("ai_explain"):
+            st.markdown(st.session_state.ai_explain)
+            st.caption("AI 仅做解读，不会修改任何优化参数。")
 
-    if "ai_messages" not in st.session_state:
-        st.session_state.ai_messages = []
-    for msg in st.session_state.ai_messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+    with tab_tune:
+        st.caption("AI 只生成建议，点击“应用并重算”后才会修改参数。")
+        examples = ["储能降到 150 度", "降碳权重设为 0.5", "峰谷价差拉大"]
+        example_cols = st.columns(len(examples))
+        for idx, (col, example) in enumerate(zip(example_cols, examples)):
+            col.button(example, key=f"nl_example_{idx}", use_container_width=True,
+                       on_click=_fill_nl_command, args=(example,))
 
-    quick_questions = [
-        "为什么我的 IRR 是这个水平？",
-        "怎么提高光伏自用率？",
-        "储能容量配多少更合适？",
-        "这份方案的主要风险是什么？",
-    ]
-    quick_rows = [st.columns(2), st.columns(2)]
-    quick_prompt = None
-    for idx, question in enumerate(quick_questions):
-        if quick_rows[idx // 2][idx % 2].button(question, key=f"ai_quick_{idx}", use_container_width=True):
-            quick_prompt = question
+        with st.form("nl_tune_form"):
+            command = st.text_input("调参指令", key="nl_param_command",
+                                    placeholder="例如：储能减半，峰谷价差拉大")
+            submitted = st.form_submit_button("💡 生成建议", type="primary")
 
-    prompt = st.chat_input("问问 AI，例如：储能容量改成 300kWh 收益会变好吗？")
-    final_prompt = prompt or quick_prompt
-    if final_prompt:
-        st.session_state.ai_messages.append({"role": "user", "content": final_prompt})
-        with st.chat_message("user"):
-            st.markdown(final_prompt)
-        with st.chat_message("assistant"):
-            with st.spinner("AI 正在结合当前方案思考..."):
-                answer = answer_question(final_prompt, ai_context, st.session_state.ai_messages[:-1], ai_config)
-            st.markdown(answer)
-        st.session_state.ai_messages.append({"role": "assistant", "content": answer})
-        st.session_state.ai_messages = st.session_state.ai_messages[-20:]
-
-    st.markdown("---")
-    st.markdown("**📄 AI 诊断报告**")
-    st.caption("基于当前参数、日汇总与逐时时序自动生成 Markdown 诊断报告，可下载留档。")
-    if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
-        with st.spinner("正在生成诊断报告..."):
-            st.session_state.ai_report = generate_report(ai_context, ai_config)
-        st.session_state.ai_actions, st.session_state.ai_action_notes = extract_actions(
-            st.session_state.ai_report, current_params
-        )
-
-    if st.session_state.get("ai_report"):
-        st.markdown(st.session_state.ai_report)
-
-        report_actions = st.session_state.get("ai_actions") or {}
-        report_notes = st.session_state.get("ai_action_notes") or []
-        if report_actions:
-            st.markdown("**⚡ 一键应用报告建议**")
-            for note in report_notes:
-                st.caption(f"- {note}")
-            if st.button("应用建议并重算", key="ai_apply_action_btn", use_container_width=True):
-                updates = dict(report_actions)
-                notes = list(report_notes)
+        auto_submit = st.session_state.pop("nl_auto_submit", False)
+        if submitted or auto_submit:
+            if not command.strip():
+                st.warning("请先输入调参指令。")
+            else:
+                updates, notes, parser = {}, [], "离线规则解析"
+                llm_result = None
+                if ai_ready:
+                    with st.spinner("大模型正在解析..."):
+                        llm_result = parse_instruction_llm(command, current_params, ai_config)
+                if llm_result:
+                    updates, notes = llm_result
+                    parser = "大模型解析"
+                else:
+                    updates, notes = parse_instruction(command, current_params)
                 if use_real_data:
                     dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
                     for key in dropped:
                         updates.pop(key, None)
                     if dropped:
                         notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
-                if updates:
-                    st.session_state["pending_param_update"] = {
-                        PARAM_KEY_MAP[key]: value for key, value in updates.items()
-                    }
-                    st.session_state["param_apply_notes"] = notes
-                    st.session_state["param_parser"] = "AI 诊断报告建议"
-                    st.rerun()
+                if not updates:
+                    st.session_state.pop("param_suggestions", None)
+                    st.warning("没有识别到可调整的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
                 else:
-                    st.warning("报告建议中的参数在当前数据模式下不可调整。")
-        else:
-            st.caption("本次报告未包含可执行参数建议，可按正文手动调整。")
+                    st.session_state["param_suggestions"] = {
+                        "updates": updates,
+                        "notes": notes,
+                        "parser": parser,
+                        "base": dict(current_params),
+                    }
 
-        st.download_button(
-            "📥 下载 AI 报告 (Markdown)",
-            data=st.session_state.ai_report.encode("utf-8"),
-            file_name="AI诊断报告.md",
-            mime="text/markdown",
-        )
+        suggestion = st.session_state.get("param_suggestions")
+        if suggestion:
+            base = suggestion["base"]
+            stale = any(
+                abs(float(current_params.get(name, 0)) - float(value)) > 1e-9
+                for name, value in base.items()
+            )
+            if stale:
+                st.warning("当前参数已发生变化，以下建议可能已过期，请重新生成。")
+
+            rows = []
+            for name, value in suggestion["updates"].items():
+                label, _, _, unit, digits = PARAM_META[name]
+                old = base.get(name)
+                rows.append({
+                    "参数": label,
+                    "当前值": "—" if old is None else f"{float(old):.{digits}f}",
+                    "建议值": f"{value:.{digits}f}",
+                    "单位": unit or "—",
+                })
+            with st.container(border=True):
+                st.markdown("**建议预览（尚未应用）**")
+                st.dataframe(rows, hide_index=True, use_container_width=True)
+                st.caption(f"解析方式：{suggestion['parser']}")
+                if st.button("⚡ 应用并重算", key="nl_apply_btn", type="primary",
+                             use_container_width=True, disabled=stale):
+                    st.session_state["pending_param_update"] = {
+                        PARAM_KEY_MAP[name]: value
+                        for name, value in suggestion["updates"].items()
+                    }
+                    st.session_state["param_apply_notes"] = suggestion["notes"]
+                    st.session_state["param_parser"] = suggestion["parser"]
+                    st.session_state.pop("param_suggestions", None)
+                    st.rerun()
+                if stale:
+                    st.caption("参数已变更，重新生成建议后才能应用。")
+
+    with tab_chat:
+        st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
+        if "ai_messages" not in st.session_state:
+            st.session_state.ai_messages = []
+        for msg in st.session_state.ai_messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        quick_questions = [
+            "为什么我的 IRR 是这个水平？",
+            "怎么提高光伏自用率？",
+            "储能容量配多少更合适？",
+            "这份方案的主要风险是什么？",
+        ]
+        quick_rows = [st.columns(2), st.columns(2)]
+        quick_prompt = None
+        for idx, question in enumerate(quick_questions):
+            if quick_rows[idx // 2][idx % 2].button(question, key=f"ai_quick_{idx}",
+                                                    use_container_width=True):
+                quick_prompt = question
+
+        with st.form("ai_chat_form", clear_on_submit=True):
+            prompt = st.text_input("提问", key="ai_chat_prompt",
+                                   placeholder="问问 AI，例如：储能容量改成 300kWh 收益会变好吗？")
+            asked = st.form_submit_button("发送")
+        final_prompt = (prompt if asked and prompt.strip() else None) or quick_prompt
+        if final_prompt:
+            st.session_state.ai_messages.append({"role": "user", "content": final_prompt})
+            with st.chat_message("user"):
+                st.markdown(final_prompt)
+            with st.chat_message("assistant"):
+                with st.spinner("AI 正在结合当前方案思考..."):
+                    answer = answer_question(final_prompt, ai_context,
+                                             st.session_state.ai_messages[:-1], ai_config)
+                st.markdown(answer)
+            st.session_state.ai_messages.append({"role": "assistant", "content": answer})
+            st.session_state.ai_messages = st.session_state.ai_messages[-20:]
+
+    with tab_report:
+        st.caption("基于当前参数、日汇总与逐时时序自动生成 Markdown 诊断报告，可下载留档。")
+        if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
+            with st.spinner("正在生成诊断报告..."):
+                st.session_state.ai_report = generate_report(ai_context, ai_config)
+            st.session_state.ai_actions, st.session_state.ai_action_notes = extract_actions(
+                st.session_state.ai_report, current_params
+            )
+
+        if st.session_state.get("ai_report"):
+            st.markdown(st.session_state.ai_report)
+
+            report_actions = st.session_state.get("ai_actions") or {}
+            report_notes = st.session_state.get("ai_action_notes") or []
+            if report_actions:
+                st.markdown("**⚡ 一键应用报告建议**")
+                for note in report_notes:
+                    st.caption(f"- {note}")
+                if st.button("应用建议并重算", key="ai_apply_action_btn", use_container_width=True):
+                    updates = dict(report_actions)
+                    notes = list(report_notes)
+                    if use_real_data:
+                        dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
+                        for key in dropped:
+                            updates.pop(key, None)
+                        if dropped:
+                            notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
+                    if updates:
+                        st.session_state["pending_param_update"] = {
+                            PARAM_KEY_MAP[key]: value for key, value in updates.items()
+                        }
+                        st.session_state["param_apply_notes"] = notes
+                        st.session_state["param_parser"] = "AI 诊断报告建议"
+                        st.rerun()
+                    else:
+                        st.warning("报告建议中的参数在当前数据模式下不可调整。")
+            else:
+                st.caption("本次报告未包含可执行参数建议，可按正文手动调整。")
+
+            st.download_button(
+                "📥 下载 AI 报告 (Markdown)",
+                data=st.session_state.ai_report.encode("utf-8"),
+                file_name="AI诊断报告.md",
+                mime="text/markdown",
+            )
