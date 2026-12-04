@@ -530,7 +530,7 @@ if nav_selection == "📊 核心调度与效益":
     if api_used:
         st.caption(f"🧮 计算服务：FastAPI 后端已连接（{API_BASE}）")
     else:
-        st.caption("🧮 计算服务：Streamlit 云端本地计算（独立后端未部署，不影响使用）")
+        st.caption("🧮 计算服务：Streamlit 云端本地计算")
 
     st.markdown("**🗂 方案入库与历史记录**")
     storage_name = backend_label()
