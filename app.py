@@ -7,7 +7,7 @@ import pandas as pd
 import numpy_financial as npf
 from core.optimizer import run_optimization
 from core.metrics import compute_metrics
-from core.ai.assistant import answer_question, extract_actions, generate_report
+from core.ai.assistant import answer_question, explain_schedule, extract_actions, generate_report
 from core.ai.llm import is_configured
 from core.ai.tuner import parse_instruction, parse_instruction_llm
 from core.storage import backend_label, list_scenarios, save_scenario
@@ -35,7 +35,7 @@ try:
 except Exception:
     pass
 
-# 自然语言调参：业务参数 -> 侧边栏控件 key
+# 报告建议：业务参数 -> 侧边栏控件 key
 PARAM_KEY_MAP = {
     "storage_kwh": "cfg_storage_kwh",
     "p_ch_max": "cfg_p_ch_max",
@@ -47,6 +47,7 @@ PARAM_KEY_MAP = {
     "price_valley": "cfg_price_valley",
     "carbon_weight": "cfg_carbon_weight",
 }
+
 
 # ============ 内置样例数据（未上传CSV时的默认数据源） ============
 SAMPLE_DF = pd.DataFrame({
@@ -236,7 +237,7 @@ st.markdown('<div class="main-title">🌿 光储荷协同智能调度系统</div
 st.markdown('<div class="sub-title">Photovoltaic-Storage-Load Synergistic Optimization Platform</div>',
             unsafe_allow_html=True)
 
-# ============ 侧边栏参数默认值（仅首次初始化，之后可由自然语言调参覆盖） ============
+# ============ 侧边栏参数默认值（仅首次初始化，之后可由用户手动调整或应用报告建议） ============
 _PARAM_DEFAULTS = {
     "cfg_pv_capacity": 500,
     "cfg_pv_efficiency": 0.85,
@@ -251,7 +252,7 @@ _PARAM_DEFAULTS = {
 for _key, _value in _PARAM_DEFAULTS.items():
     st.session_state.setdefault(_key, _value)
 
-# ============ 自然语言调参：应用待更新参数（必须在侧边栏控件创建之前执行） ============
+# ============ 应用报告建议：写入待更新参数（必须在侧边栏控件创建之前执行） ============
 if st.session_state.get("pending_param_update"):
     for _key, _value in st.session_state["pending_param_update"].items():
         st.session_state[_key] = _value
@@ -371,15 +372,17 @@ with st.sidebar:
                               key="cfg_carbon_weight")
 
     st.markdown("---")
-    st.markdown("**🤖 AI 助手设置（DeepSeek）**")
+    st.markdown("**🤖 AI 助手设置（OpenAI 兼容）**")
     st.session_state.setdefault("ai_api_key", "")
     st.session_state.setdefault("ai_base_url", "https://api.deepseek.com/v1")
     st.session_state.setdefault("ai_model", "deepseek-chat")
-    st.text_input("DeepSeek API Key", type="password", key="ai_api_key", placeholder="sk-...")
+    st.text_input("API Key", type="password", key="ai_api_key", placeholder="sk-...（本地 Ollama 可留空）")
     with st.expander("高级设置", expanded=False):
         st.text_input("API Base URL", key="ai_base_url")
         st.text_input("模型名称", key="ai_model")
-    st.caption("Key 仅保存在当前会话内存；也可设置环境变量 DEEPSEEK_API_KEY。未配置时使用离线规则回答。")
+    st.caption("支持 DeepSeek、豆包、通义千问等 OpenAI 兼容接口；本地 Ollama 示例："
+               "Base URL 填 http://localhost:11434/v1，模型填 qwen2.5，Key 留空。"
+               "Key 仅保存在当前会话内存，也可设置环境变量 DEEPSEEK_API_KEY。")
 
 T = 24
 hours = np.arange(T)
@@ -454,6 +457,10 @@ ai_config = {
 }
 ai_ready = is_configured(ai_config)
 carbon_economy = metrics["annual_saving"] / metrics["co2_reduction"] if metrics["co2_reduction"] > 0 else 0
+daily_cost = float((res["grid_buy"] * price_buy).sum())
+baseline_daily_cost = float((baseline_grid_buy * price_buy).sum())
+daily_carbon_kg = float((res["grid_buy"] * emission_factor_ts).sum())
+baseline_daily_carbon_kg = float((baseline_grid_buy * emission_factor_ts).sum())
 ai_context = {
     "data_source": "上传的真实时序 CSV" if use_real_data else "内置样例数据",
     "pv_capacity_kw": pv_capacity,
@@ -467,12 +474,27 @@ ai_context = {
     "carbon_weight": carbon_weight,
     "pv_daily_kwh": float(pv_forecast.sum()),
     "load_daily_kwh": float(load_forecast.sum()),
+    "daily_cost": daily_cost,
+    "baseline_daily_cost": baseline_daily_cost,
+    "daily_saving": baseline_daily_cost - daily_cost,
+    "daily_carbon_kg": daily_carbon_kg,
+    "baseline_daily_carbon_kg": baseline_daily_carbon_kg,
     "metrics": metrics,
     "carbon_economy": carbon_economy,
     "dispatch": {
         "peak_demand_kw": float(res["peak_demand"]) if res is not None else None,
         "daily_charge_kwh": float(res["charge"].sum()) if res is not None else None,
         "daily_discharge_kwh": float(res["discharge"].sum()) if res is not None else None,
+    },
+    "hourly": {
+        "hours": list(range(T)),
+        "price": price_buy.tolist(),
+        "pv": pv_forecast.tolist(),
+        "load": load_forecast.tolist(),
+        "grid_buy": res["grid_buy"].tolist(),
+        "charge": res["charge"].tolist(),
+        "discharge": res["discharge"].tolist(),
+        "soc": res["soc"].tolist(),
     },
 }
 
@@ -845,14 +867,33 @@ elif nav_selection == "📄 智能评估报告导出":
 
 elif nav_selection == "🤖 AI 智能助手":
     st.markdown("**🤖 AI 智能助手**")
+    applied_notes = st.session_state.pop("param_apply_notes", None)
+    if applied_notes:
+        st.success("已应用：" + "；".join(applied_notes))
+        applied_parser = st.session_state.pop("param_parser", "")
+        if applied_parser:
+            st.caption(f"来源：{applied_parser}")
     if ai_ready:
-        st.success("已连接 DeepSeek，可进行智能问答与诊断报告生成。")
+        model_name = ai_config.get("model") or "OpenAI 兼容模型"
+        st.success(f"已连接大模型（{model_name}），可进行方案解读、智能问答与报告生成。")
     else:
-        st.info("未配置 DeepSeek API Key：当前使用离线规则回答。到左侧「AI 助手设置」填入 Key 即可启用大模型。")
+        st.info("未检测到大模型配置：当前使用离线规则回答。云端接口请在左侧填入 API Key；"
+                "本地 Ollama 只需把 Base URL 改为 http://localhost:11434/v1，Key 可留空。")
 
-    st.markdown("**🛠 自然语言调参**")
-    st.caption("用一句话修改参数并自动重算，例如：帮我把储能降到 150 度、峰谷价差拉大。"
-               "已配置 Key 时由大模型解析，否则使用离线规则。")
+    st.markdown("**🔎 解读优化结果**")
+    st.caption("把当前方案的成本、碳排放、逐时充放电与 SOC 交给大模型，用通俗语言解读调度逻辑。")
+    if st.button("🧠 解读当前方案", type="primary", key="ai_explain_btn"):
+        with st.spinner("AI 正在解读调度方案..."):
+            st.session_state.ai_explain = explain_schedule(ai_context, ai_config)
+
+    if st.session_state.get("ai_explain"):
+        st.markdown(st.session_state.ai_explain)
+        st.caption("AI 仅做解读，不会修改任何优化参数。")
+
+    st.markdown("---")
+    st.markdown("**🛠 参数调整建议（只读）**")
+    st.caption("用一句话描述想调整的参数，AI 只给出建议值，不会修改底层优化参数；"
+               "请按建议在左侧「参数配置中心」手动调整，再点击执行优化。")
     current_params = {
         "storage_kwh": storage_kwh,
         "p_ch_max": p_ch_max,
@@ -864,13 +905,13 @@ elif nav_selection == "🤖 AI 智能助手":
         "price_valley": price_valley,
         "carbon_weight": carbon_weight,
     }
-    command = st.text_input("调参指令", key="nl_param_command",
+    command = st.text_input("参数调整咨询", key="nl_param_command",
                             placeholder="例如：储能降到 150 度，峰谷价差拉大")
-    if st.button("✅ 应用到侧边栏并重算", key="nl_apply_btn"):
+    if st.button("💡 生成调整建议", key="nl_suggest_btn"):
         updates, notes, parser = {}, [], "离线规则解析"
         llm_result = None
         if ai_ready and command.strip():
-            with st.spinner("大模型正在解析指令..."):
+            with st.spinner("大模型正在解析..."):
                 llm_result = parse_instruction_llm(command, current_params, ai_config)
         if llm_result:
             updates, notes = llm_result
@@ -884,20 +925,17 @@ elif nav_selection == "🤖 AI 智能助手":
             if dropped:
                 notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
         if not updates:
-            st.warning("没有识别到可修改的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
+            st.session_state.pop("param_suggestions", None)
+            st.warning("没有识别到可调整的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
         else:
-            st.session_state["pending_param_update"] = {
-                PARAM_KEY_MAP[key]: value for key, value in updates.items()
-            }
-            st.session_state["param_apply_notes"] = notes
-            st.session_state["param_parser"] = parser
-            st.rerun()
+            st.session_state["param_suggestions"] = {"notes": notes, "parser": parser}
 
-    if st.session_state.get("param_apply_notes"):
-        st.success("已应用：" + "；".join(st.session_state["param_apply_notes"]))
-        if st.session_state.get("param_parser"):
-            st.caption(f"解析方式：{st.session_state['param_parser']}")
+    suggestion = st.session_state.get("param_suggestions")
+    if suggestion:
+        st.info("参考建议（不会自动应用）：" + "；".join(suggestion["notes"]))
+        st.caption(f"解析方式：{suggestion['parser']}。请在左侧手动修改后重新执行优化。")
 
+    st.markdown("---")
     st.markdown("**💬 智能问答**")
     st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
 
@@ -919,7 +957,7 @@ elif nav_selection == "🤖 AI 智能助手":
         if quick_rows[idx // 2][idx % 2].button(question, key=f"ai_quick_{idx}", use_container_width=True):
             quick_prompt = question
 
-    prompt = st.chat_input("问问 AI，例如：怎么提高 IRR？")
+    prompt = st.chat_input("问问 AI，例如：储能容量改成 300kWh 收益会变好吗？")
     final_prompt = prompt or quick_prompt
     if final_prompt:
         st.session_state.ai_messages.append({"role": "user", "content": final_prompt})
@@ -934,7 +972,7 @@ elif nav_selection == "🤖 AI 智能助手":
 
     st.markdown("---")
     st.markdown("**📄 AI 诊断报告**")
-    st.caption("基于当前参数与指标自动生成 Markdown 诊断报告，可下载留档。")
+    st.caption("基于当前参数、日汇总与逐时时序自动生成 Markdown 诊断报告，可下载留档。")
     if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
         with st.spinner("正在生成诊断报告..."):
             st.session_state.ai_report = generate_report(ai_context, ai_config)

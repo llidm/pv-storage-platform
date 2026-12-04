@@ -1,4 +1,4 @@
-"""AI 问答与诊断报告：优先调用大模型，未配置 Key 或调用失败时使用离线规则兜底。"""
+"""AI 方案解读、问答与诊断报告：优先调用大模型，未配置或调用失败时使用离线规则兜底。"""
 
 import json
 import re
@@ -35,8 +35,36 @@ def _fmt_irr(metrics):
     return "—" if irr is None else _num(irr * 100, 1, "%")
 
 
+def build_series_text(context):
+    """把 24 小时电价、购电、充放电与 SOC 时序整理成紧凑表格文本。"""
+    hourly = (context or {}).get("hourly") or {}
+    hours = hourly.get("hours") or []
+    if not hours:
+        return "（无逐时时序数据）"
+
+    fields = [
+        ("price", "电价", 3),
+        ("pv", "光伏", 1),
+        ("load", "负荷", 1),
+        ("grid_buy", "购电", 1),
+        ("charge", "充电", 1),
+        ("discharge", "放电", 1),
+        ("soc", "SOC", 1),
+    ]
+    available = [(key, label, digits) for key, label, digits in fields if hourly.get(key)]
+    rows = ["小时," + ",".join(label for _, label, _ in available)]
+    for idx, hour in enumerate(hours):
+        values = [str(int(hour))]
+        for key, _, digits in available:
+            series = hourly.get(key) or []
+            value = series[idx] if idx < len(series) else None
+            values.append(f"{float(value):.{digits}f}" if value is not None else "—")
+        rows.append(",".join(values))
+    return "\n".join(rows)
+
+
 def build_context_text(context):
-    """把当前参数、指标、调度结果整理成可注入提示词的文本。"""
+    """把当前参数、指标、日汇总与逐时时序整理成可注入提示词的文本。"""
     ctx = context or {}
     m = ctx.get("metrics") or {}
     d = ctx.get("dispatch") or {}
@@ -50,6 +78,11 @@ def build_context_text(context):
         f"降碳权重：{ctx.get('carbon_weight', '—')}",
         f"光伏日发电量：{_num(ctx.get('pv_daily_kwh'), 0, ' kWh')}；"
         f"日负荷电量：{_num(ctx.get('load_daily_kwh'), 0, ' kWh')}",
+        f"日购电成本：{_num(ctx.get('daily_cost'), 0, ' 元')}；"
+        f"无储能基线：{_num(ctx.get('baseline_daily_cost'), 0, ' 元')}；"
+        f"日节省：{_num(ctx.get('daily_saving'), 0, ' 元')}",
+        f"日碳排放：{_num(ctx.get('daily_carbon_kg'), 0, ' kg')}；"
+        f"无储能基线：{_num(ctx.get('baseline_daily_carbon_kg'), 0, ' kg')}",
         f"光伏自用率：{_num((m.get('self_use_rate') or 0) * 100, 1, '%')}",
         f"年电费节省：{_num((m.get('annual_saving') or 0) / 10000, 2, ' 万元')}",
         f"年减少外购电量：{_num(m.get('annual_grid_reduction'), 0, ' kWh')}",
@@ -61,6 +94,9 @@ def build_context_text(context):
         f"最大需量：{_num(d.get('peak_demand_kw'), 1, ' kW')}",
         f"日充电量：{_num(d.get('daily_charge_kwh'), 1, ' kWh')}；"
         f"日放电量：{_num(d.get('daily_discharge_kwh'), 1, ' kWh')}",
+        "",
+        "逐时调度明细（电价 元/kWh，功率 kW，SOC kWh）：",
+        build_series_text(ctx),
     ]
     return "\n".join(lines)
 
@@ -110,7 +146,7 @@ def _offline_answer(question, context, knowledge):
         f"年减碳量：{_num(m.get('co2_reduction'), 1, ' 吨')}",
         f"- 减排经济性：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}",
         "",
-        "> 在左侧「AI 助手设置」填入 DeepSeek API Key 后，可获得结合当前参数与知识库的完整对话回答。",
+        "> 在左侧「AI 助手设置」填入 API Key（或改用本地 Ollama）后，可获得结合当前参数与知识库的完整对话回答。",
     ])
     return "\n".join(lines)
 
@@ -141,6 +177,98 @@ def answer_question(question, context, history=None, config=None):
         return chat_completion(messages, config)
     except Exception as exc:  # noqa: BLE001 - 任何失败都降级，保证页面可用
         return _offline_answer(question, context, knowledge) + f"\n\n> 大模型调用失败：{exc}；已切换为离线回答。"
+
+
+def _fmt_hour_ranges(hours):
+    """把小时列表压缩成 0:00-6:00 这样的区间文本。"""
+    hours = sorted(int(hour) for hour in hours)
+    if not hours:
+        return "无"
+    groups = []
+    start = prev = hours[0]
+    for hour in hours[1:]:
+        if hour == prev + 1:
+            prev = hour
+            continue
+        groups.append((start, prev))
+        start = prev = hour
+    groups.append((start, prev))
+    return "、".join(f"{a}:00" if a == b else f"{a}:00-{b}:00" for a, b in groups)
+
+
+def _offline_explain(context):
+    """未配置大模型时，用规则从时序中提炼调度逻辑。"""
+    ctx = context or {}
+    hourly = ctx.get("hourly") or {}
+    hours = hourly.get("hours") or list(range(24))
+    charge = hourly.get("charge") or []
+    discharge = hourly.get("discharge") or []
+    charge_hours = [hours[i] for i, value in enumerate(charge) if i < len(hours) and (value or 0) > 1e-6]
+    discharge_hours = [hours[i] for i, value in enumerate(discharge) if i < len(hours) and (value or 0) > 1e-6]
+
+    daily_cost = ctx.get("daily_cost")
+    baseline_cost = ctx.get("baseline_daily_cost")
+    daily_carbon = ctx.get("daily_carbon_kg")
+    baseline_carbon = ctx.get("baseline_daily_carbon_kg")
+    carbon_delta = None
+    if daily_carbon is not None and baseline_carbon is not None:
+        carbon_delta = float(baseline_carbon) - float(daily_carbon)
+
+    weight = ctx.get("carbon_weight")
+    lines = [
+        "（未配置大模型，以下为离线规则解读）",
+        "",
+        "**调度逻辑**",
+        f"储能在 {_fmt_hour_ranges(charge_hours)} 充电，在 {_fmt_hour_ranges(discharge_hours)} 放电。"
+        "整体思路是在谷段或低价时段购电存入电池，在峰段高价时段放出，替代高价购电。",
+        "",
+        "**经济与碳排**",
+        f"日购电成本 {_num(daily_cost, 0, ' 元')}，无储能基线为 {_num(baseline_cost, 0, ' 元')}，"
+        f"日节省 {_num(ctx.get('daily_saving'), 0, ' 元')}；日碳排放 {_num(daily_carbon, 0, ' kg')}，"
+        f"较基线减少 {_num(carbon_delta, 0, ' kg')}。",
+        "",
+        "**优化建议**",
+    ]
+    tips = []
+    if weight is not None and float(weight) == 0:
+        tips.append("当前降碳权重为 0，方案以经济性优先；若更看重降碳，可在左侧把降碳权重调到 0.2~0.5 后重新优化。")
+    elif weight is not None and float(weight) >= 0.6:
+        tips.append("当前降碳权重较高，减碳效果更明显但经济性可能让位；若更看重收益，可适当下调权重。")
+    tips.append("可尝试小幅调整储能容量与充放电功率，对比日成本与日碳排变化后再确定最终配置。")
+    lines.extend(f"{i}. {tip}" for i, tip in enumerate(tips, 1))
+    lines.extend([
+        "",
+        "> 调参请手动在左侧「参数配置中心」修改后重新执行优化，系统不会根据 AI 输出自动改参数。",
+    ])
+    return "\n".join(lines)
+
+
+def explain_schedule(context, config=None):
+    """用自然语言解读当前调度方案；只做解读，不修改任何参数。"""
+    if not is_configured(config):
+        return _offline_explain(context)
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "你是光储荷协同调度系统的方案解读助手，读者是零基础的园区业主。\n"
+                "请只依据“当前系统数据”解读这份 24 小时调度方案：\n"
+                "1. 说明储能在哪些谷段/低价时段充电、在哪些峰段/高价时段放电，以及这样安排的原因；\n"
+                "2. 给出日购电成本、日碳排放，以及相对无储能基线的变化，可补充年化指标；\n"
+                "3. 给出 1~2 条优化方向（如储能容量、峰谷价差、降碳权重），只做建议，不承诺收益；\n"
+                "4. 所有数字必须来自给定数据，不得编造，数据缺失写“—”；\n"
+                "5. 用简体中文，按“**调度逻辑** / **经济与碳排** / **优化建议**”三段输出，全文 300~500 字；\n"
+                "6. 你只负责解读，禁止输出参数修改指令、JSON 或任何自动执行动作。"
+            ),
+        },
+        {"role": "user", "content": "当前系统数据：\n" + build_context_text(context)},
+    ]
+
+    try:
+        return chat_completion(messages, config, temperature=0.3)
+    except Exception as exc:  # noqa: BLE001 - 失败时降级，保证页面可用
+        return _offline_explain(context) + f"\n\n> 大模型调用失败：{exc}；已切换为离线解读。"
 
 
 def _suggestions(context):
@@ -219,7 +347,7 @@ def _offline_report(context):
     lines = [
         "## 光储荷协同优化 · AI 诊断报告",
         "",
-        "> 当前未配置 DeepSeek API Key，以下为基于系统指标的离线规则诊断；配置 Key 后可生成更完整的 AI 报告。",
+        "> 当前未配置大模型，以下为基于系统指标的离线规则诊断；配置 API 后可生成更完整的 AI 报告。",
         "",
         "**一、方案概况**",
         f"- 数据源：{ctx.get('data_source', '—')}",
@@ -230,6 +358,11 @@ def _offline_report(context):
         f"- 降碳权重：{ctx.get('carbon_weight', '—')}",
         "",
         "**二、核心指标解读**",
+        f"- **日购电成本**：{_num(ctx.get('daily_cost'), 0, ' 元')}，"
+        f"无储能基线 {_num(ctx.get('baseline_daily_cost'), 0, ' 元')}，"
+        f"日节省 {_num(ctx.get('daily_saving'), 0, ' 元')}。",
+        f"- **日碳排放**：{_num(ctx.get('daily_carbon_kg'), 0, ' kg')}，"
+        f"无储能基线 {_num(ctx.get('baseline_daily_carbon_kg'), 0, ' kg')}。",
         f"- **IRR（内部收益率）**：{irr_txt}，衡量项目自身盈利能力。",
         f"- **静态回收期**：{_num(m.get('payback'), 1, ' 年')}；"
         f"**10 年 NPV**：{_num((m.get('npv') or 0) / 10000, 2, ' 万元')}。",
@@ -280,12 +413,14 @@ def generate_report(context, config=None):
                 "1. 只使用给出的数据，不得编造数字，缺失数据用“—”表示。\n"
                 "2. 结构固定为：## 一、方案概况；## 二、核心指标解读；## 三、主要发现；"
                 "## 四、优化建议；## 五、风险提示；## 六、可执行建议。\n"
-                "3. 优化建议给出 3 条具体、可操作的参数调整方向（储能容量、电价、光伏、降碳权重等），"
+                "3. 核心指标解读需包含日购电成本、日碳排放、IRR、回收期与年化指标；"
+                "如引用了逐时数据，说明充电、放电和 SOC 的关键时段。\n"
+                "4. 优化建议给出 3 条具体、可操作的参数调整方向（储能容量、电价、光伏、降碳权重等），"
                 "说明预期影响但不承诺收益。\n"
-                "4. 正文 400~600 字，简体中文，表达清晰。\n"
-                "5. “## 六、可执行建议”下只输出一个 json 代码块，不要写其他文字，格式为：\n"
+                "5. 正文 400~600 字，简体中文，表达清晰。\n"
+                "6. “## 六、可执行建议”下只输出一个 json 代码块，不要写其他文字，格式为：\n"
                 '{"actions": [{"param": "参数名", "value": 数值, "reason": "一句话理由"}]}\n'
-                "6. param 只能从下面的参数白名单中选择，value 必须在范围内；给出 1~3 条；"
+                "7. param 只能从下面的参数白名单中选择，value 必须在范围内；给出 1~3 条；"
                 "没有合适建议时输出 {\"actions\": []}。参数白名单：\n"
                 + param_catalog()
             ),
