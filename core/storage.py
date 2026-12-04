@@ -36,13 +36,14 @@ def backend_label():
     return storage_label()
 
 
-def save_scenario(name, params, metrics, dataset_id=None):
+def save_scenario(name, params, metrics, dataset_id=None, user_id=None):
     """保存方案，返回 (id, 保存时间)。失败时抛出异常。"""
     _ensure_db()
     db = get_session_factory()()
     try:
         row = Scenario(
             name=name,
+            user_id=user_id,
             dataset_id=dataset_id,
             params_json=json.dumps(_clean(params), ensure_ascii=False),
             metrics_json=json.dumps(_clean(metrics), ensure_ascii=False),
@@ -55,12 +56,15 @@ def save_scenario(name, params, metrics, dataset_id=None):
         db.close()
 
 
-def list_scenarios(limit=10):
-    """按时间倒序返回最近的方案列表。失败时抛出异常。"""
+def list_scenarios(limit=10, user_id=None):
+    """按时间倒序返回最近的方案列表。传入 user_id 时只返回该账号的数据。"""
     _ensure_db()
     db = get_session_factory()()
     try:
-        rows = db.query(Scenario).order_by(Scenario.id.desc()).limit(limit).all()
+        query = db.query(Scenario)
+        if user_id is not None:
+            query = query.filter(Scenario.user_id == user_id)
+        rows = query.order_by(Scenario.id.desc()).limit(limit).all()
         result = []
         for row in rows:
             params = json.loads(row.params_json)
