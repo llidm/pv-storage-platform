@@ -11,6 +11,13 @@ from core.ai.assistant import answer_question, generate_report
 from core.ai.llm import is_configured
 from core.ai.tuner import parse_instruction
 from core.storage import backend_label, list_scenarios, save_scenario
+from core.auth import (
+    authenticate_user,
+    current_user as get_current_user,
+    login_session,
+    logout_session,
+    register_user,
+)
 from io import BytesIO
 import os
 import requests
@@ -251,6 +258,53 @@ if st.session_state.get("pending_param_update"):
     st.session_state["pending_param_update"] = {}
 
 with st.sidebar:
+    st.markdown("**👤 账号**")
+    user = get_current_user()
+    if user:
+        st.caption(f"已登录：{user['username']}")
+        if st.button("🚪 退出登录", key="auth_logout", use_container_width=True):
+            logout_session()
+            st.rerun()
+    else:
+        st.caption("未登录：可匿名试用；登录后可保存并查看个人历史")
+        if st.button("🔐 登录 / 注册", key="auth_open", use_container_width=True):
+            st.session_state["auth_panel"] = not st.session_state.get("auth_panel", False)
+            st.rerun()
+        if st.session_state.get("auth_panel"):
+            login_tab, register_tab = st.tabs(["登录", "注册"])
+            with login_tab:
+                with st.form("auth_login_form"):
+                    login_name = st.text_input("用户名", key="auth_login_name")
+                    login_password = st.text_input("密码", type="password", key="auth_login_password")
+                    login_submit = st.form_submit_button("登录", use_container_width=True)
+                if login_submit:
+                    account = authenticate_user(login_name, login_password)
+                    if account:
+                        login_session(account)
+                        st.session_state["auth_panel"] = False
+                        st.rerun()
+                    else:
+                        st.error("用户名或密码错误")
+            with register_tab:
+                with st.form("auth_register_form"):
+                    reg_name = st.text_input("用户名", key="auth_reg_name",
+                                             help="2-20 位中文、字母、数字或下划线")
+                    reg_password = st.text_input("密码", type="password", key="auth_reg_password",
+                                                 help="至少 6 位")
+                    reg_confirm = st.text_input("确认密码", type="password", key="auth_reg_confirm")
+                    reg_submit = st.form_submit_button("注册并登录", use_container_width=True)
+                if reg_submit:
+                    if reg_password != reg_confirm:
+                        st.error("两次输入的密码不一致")
+                    else:
+                        account, error = register_user(reg_name, reg_password)
+                        if account:
+                            login_session(account)
+                            st.session_state["auth_panel"] = False
+                            st.rerun()
+                        else:
+                            st.error(error)
+    st.markdown("---")
     st.markdown("**🛠 参数配置中心**")
     st.markdown("---")
     st.markdown("**📂 时序数据上传（CSV）**")
@@ -534,65 +588,51 @@ if nav_selection == "📊 核心调度与效益":
 
     st.markdown("**🗂 方案入库与历史记录**")
     storage_name = backend_label()
-    save_col, info_col = st.columns([1, 3])
-    with save_col:
-        if st.button("💾 保存当前方案", key="save_scenario"):
-            scenario_name = f"{'上传数据' if use_real_data else '样例数据'} · {storage_kwh:.0f} kWh"
-            scenario_params = {key: float(value) for key, value in params.items()
-                               if key != "emission_factor_ts"}
-            scenario_metrics = {key: (None if value is None else float(value))
-                                for key, value in metrics.items()}
-            saved = False
-            try:
-                saved_id, _ = save_scenario(scenario_name, scenario_params, scenario_metrics)
-                st.success(f"已保存到 {storage_name}，方案 ID：{saved_id}")
-                saved = True
-            except Exception:
+    if user is None:
+        st.info("当前为匿名试用：计算与图表全部可用；登录后可保存方案并查看个人历史。")
+        if st.button("🔐 登录 / 注册后可保存", key="save_login"):
+            st.session_state["auth_panel"] = True
+            st.rerun()
+    else:
+        save_col, info_col = st.columns([1, 3])
+        with save_col:
+            if st.button("💾 保存当前方案", key="save_scenario"):
+                scenario_name = f"{'上传数据' if use_real_data else '样例数据'} · {storage_kwh:.0f} kWh"
+                scenario_params = {key: float(value) for key, value in params.items()
+                                   if key != "emission_factor_ts"}
+                scenario_metrics = {key: (None if value is None else float(value))
+                                    for key, value in metrics.items()}
                 try:
-                    save_resp = requests.post(
-                        f"{API_BASE}/api/scenarios",
-                        json={"name": scenario_name, "params": scenario_params,
-                              "metrics": scenario_metrics},
-                        timeout=30,
-                    )
-                    save_resp.raise_for_status()
-                    st.success(f"已保存到 FastAPI 后端，方案 ID：{save_resp.json()['id']}")
-                    saved = True
-                except Exception:
-                    st.error("保存失败：数据库未连接。请检查 Streamlit Secrets 中的 SUPABASE_DB_URL")
-            if not saved:
-                st.caption(f"当前存储：{storage_name}")
-    with info_col:
-        st.caption(f"存储：{storage_name} ｜ 数据表：scenarios / datasets")
-        if storage_name.startswith("SQLite"):
-            st.caption("提示：配置 SUPABASE_DB_URL 后，云端可持久化保存历史。")
+                    saved_id, _ = save_scenario(scenario_name, scenario_params, scenario_metrics,
+                                                user_id=user["id"])
+                    st.success(f"已保存到 {storage_name}，方案 ID：{saved_id}（账号：{user['username']}）")
+                except Exception as exc:
+                    st.error(f"保存失败：{exc}")
+        with info_col:
+            st.caption(f"当前账号：{user['username']} ｜ 存储：{storage_name} ｜ 数据表：scenarios / datasets")
+            if storage_name.startswith("SQLite"):
+                st.caption("提示：配置 SUPABASE_DB_URL 后，云端可持久化保存历史。")
 
-    with st.expander("查看历史方案（最近 10 条）", expanded=False):
-        history = None
-        history_source = storage_name
-        try:
-            history = list_scenarios(10)
-        except Exception:
+        with st.expander("查看我的历史方案（最近 10 条）", expanded=False):
             try:
-                history = requests.get(f"{API_BASE}/api/scenarios",
-                                       params={"limit": 10}, timeout=15).json()
-                history_source = "FastAPI 后端"
-            except Exception:
-                st.caption("数据库未连接，历史记录不可用。请在 Streamlit Secrets 配置 SUPABASE_DB_URL。")
-        if history is not None:
-            if history:
-                history_df = pd.DataFrame(history).rename(columns={
-                    "id": "ID", "name": "方案名称", "created_at": "保存时间",
-                    "storage_kwh": "储能(kWh)", "carbon_weight": "降碳权重",
-                    "irr": "IRR", "annual_saving": "年节省(元)",
-                    "co2_reduction": "年减碳(吨)", "payback": "回收期(年)",
-                })
-                history_df["IRR"] = history_df["IRR"].apply(
-                    lambda value: f"{value * 100:.1f}%" if value is not None else "—")
-                st.dataframe(history_df, use_container_width=True, hide_index=True)
-                st.caption(f"数据来源：{history_source}")
-            else:
-                st.caption("暂无历史记录，点击上方「保存当前方案」即可入库。")
+                history = list_scenarios(10, user_id=user["id"])
+            except Exception as exc:
+                history = None
+                st.caption(f"历史记录不可用：{exc}")
+            if history is not None:
+                if history:
+                    history_df = pd.DataFrame(history).rename(columns={
+                        "id": "ID", "name": "方案名称", "created_at": "保存时间",
+                        "storage_kwh": "储能(kWh)", "carbon_weight": "降碳权重",
+                        "irr": "IRR", "annual_saving": "年节省(元)",
+                        "co2_reduction": "年减碳(吨)", "payback": "回收期(年)",
+                    })
+                    history_df["IRR"] = history_df["IRR"].apply(
+                        lambda value: f"{value * 100:.1f}%" if value is not None else "—")
+                    st.dataframe(history_df, use_container_width=True, hide_index=True)
+                    st.caption(f"数据来源：{storage_name}（仅显示账号 {user['username']} 的记录）")
+                else:
+                    st.caption("暂无历史记录，点击上方「保存当前方案」即可入库。")
 
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("**🔍 多配置方案测算对比**")
