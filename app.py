@@ -7,7 +7,7 @@ import pandas as pd
 import numpy_financial as npf
 from core.optimizer import run_optimization
 from core.metrics import compute_metrics
-from core.ai.assistant import answer_question, generate_report
+from core.ai.assistant import answer_question, extract_actions, generate_report
 from core.ai.llm import is_configured
 from core.ai.tuner import parse_instruction, parse_instruction_llm
 from core.storage import backend_label, list_scenarios, save_scenario
@@ -938,9 +938,40 @@ elif nav_selection == "🤖 AI 智能助手":
     if st.button("✨ 生成 AI 诊断报告", type="primary", key="ai_report_btn"):
         with st.spinner("正在生成诊断报告..."):
             st.session_state.ai_report = generate_report(ai_context, ai_config)
+        st.session_state.ai_actions, st.session_state.ai_action_notes = extract_actions(
+            st.session_state.ai_report, current_params
+        )
 
     if st.session_state.get("ai_report"):
         st.markdown(st.session_state.ai_report)
+
+        report_actions = st.session_state.get("ai_actions") or {}
+        report_notes = st.session_state.get("ai_action_notes") or []
+        if report_actions:
+            st.markdown("**⚡ 一键应用报告建议**")
+            for note in report_notes:
+                st.caption(f"- {note}")
+            if st.button("应用建议并重算", key="ai_apply_action_btn", use_container_width=True):
+                updates = dict(report_actions)
+                notes = list(report_notes)
+                if use_real_data:
+                    dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
+                    for key in dropped:
+                        updates.pop(key, None)
+                    if dropped:
+                        notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
+                if updates:
+                    st.session_state["pending_param_update"] = {
+                        PARAM_KEY_MAP[key]: value for key, value in updates.items()
+                    }
+                    st.session_state["param_apply_notes"] = notes
+                    st.session_state["param_parser"] = "AI 诊断报告建议"
+                    st.rerun()
+                else:
+                    st.warning("报告建议中的参数在当前数据模式下不可调整。")
+        else:
+            st.caption("本次报告未包含可执行参数建议，可按正文手动调整。")
+
         st.download_button(
             "📥 下载 AI 报告 (Markdown)",
             data=st.session_state.ai_report.encode("utf-8"),

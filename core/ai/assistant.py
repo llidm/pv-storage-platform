@@ -1,7 +1,11 @@
 """AI 问答与诊断报告：优先调用大模型，未配置 Key 或调用失败时使用离线规则兜底。"""
 
+import json
+import re
+
 from .llm import chat_completion, is_configured
 from .rag import retrieve
+from .tuner import normalize_updates, param_catalog
 
 SYSTEM_PROMPT = (
     "你是“光储荷协同智能调度系统”的能源经济分析助手，服务对象是零基础的园区能源管理者。\n"
@@ -59,6 +63,30 @@ def build_context_text(context):
         f"日放电量：{_num(d.get('daily_discharge_kwh'), 1, ' kWh')}",
     ]
     return "\n".join(lines)
+
+
+def extract_actions(report, current=None):
+    """从报告末尾的 json 代码块中提取可执行参数建议，返回 (参数更新, 变更说明)。"""
+    if not report:
+        return {}, []
+    blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", report, re.IGNORECASE)
+    actions = None
+    for block in reversed(blocks):
+        try:
+            data = json.loads(block)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("actions"), list):
+            actions = data["actions"]
+            break
+    if not actions:
+        return {}, []
+
+    raw = {}
+    for item in actions:
+        if isinstance(item, dict) and isinstance(item.get("param"), str):
+            raw[item["param"]] = item.get("value")
+    return normalize_updates(raw, current or {})
 
 
 def _offline_answer(question, context, knowledge):
@@ -145,6 +173,30 @@ def _suggestions(context):
     return tips[:3]
 
 
+def _offline_actions(context):
+    """离线模式下按指标给出可一键应用的保守建议。"""
+    ctx = context or {}
+    m = ctx.get("metrics") or {}
+    irr = m.get("irr")
+    storage = float(ctx.get("storage_kwh") or 0)
+    weight = float(ctx.get("carbon_weight") or 0)
+
+    actions = []
+    if irr is not None and irr < 0.08 and storage > 0:
+        actions.append({
+            "param": "storage_kwh",
+            "value": max(10.0, round(storage * 0.75 / 10) * 10),
+            "reason": "IRR 偏低，降低储能容量可减少初始投入",
+        })
+    if weight == 0:
+        actions.append({
+            "param": "carbon_weight",
+            "value": 0.3,
+            "reason": "当前仅追求经济性，可提高降碳权重观察减碳效果",
+        })
+    return actions[:2]
+
+
 def _offline_report(context):
     ctx = context or {}
     m = ctx.get("metrics") or {}
@@ -198,7 +250,18 @@ def _offline_report(context):
         "实际项目需结合真实造价、电价政策与设备衰减复核。",
         f"- 当前最大需量为 {_num(d.get('peak_demand_kw'), 1, ' kW')}，"
         "需量电费与变压器容量约束可能进一步影响实际收益。",
+        "",
+        "**六、可执行建议**",
     ])
+    actions = _offline_actions(ctx)
+    if actions:
+        lines.extend([
+            "```json",
+            json.dumps({"actions": actions}, ensure_ascii=False),
+            "```",
+        ])
+    else:
+        lines.append("当前指标未触发预设调参规则，可手动调整参数观察效果。")
     return "\n".join(lines)
 
 
@@ -216,10 +279,15 @@ def generate_report(context, config=None):
                 "读者是零基础的园区能源管理者。要求：\n"
                 "1. 只使用给出的数据，不得编造数字，缺失数据用“—”表示。\n"
                 "2. 结构固定为：## 一、方案概况；## 二、核心指标解读；## 三、主要发现；"
-                "## 四、优化建议；## 五、风险提示。\n"
+                "## 四、优化建议；## 五、风险提示；## 六、可执行建议。\n"
                 "3. 优化建议给出 3 条具体、可操作的参数调整方向（储能容量、电价、光伏、降碳权重等），"
                 "说明预期影响但不承诺收益。\n"
-                "4. 全文 400~600 字，简体中文，表达清晰。"
+                "4. 正文 400~600 字，简体中文，表达清晰。\n"
+                "5. “## 六、可执行建议”下只输出一个 json 代码块，不要写其他文字，格式为：\n"
+                '{"actions": [{"param": "参数名", "value": 数值, "reason": "一句话理由"}]}\n'
+                "6. param 只能从下面的参数白名单中选择，value 必须在范围内；给出 1~3 条；"
+                "没有合适建议时输出 {\"actions\": []}。参数白名单：\n"
+                + param_catalog()
             ),
         },
         {"role": "user", "content": "当前系统数据：\n" + context_text},

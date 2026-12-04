@@ -115,6 +115,30 @@ def _apply_and_notes(updates, current):
     return updates, notes
 
 
+def param_catalog():
+    """参数白名单描述，供提示词复用。"""
+    lines = []
+    for name, (label, low, high, unit, _) in PARAM_META.items():
+        unit_text = f"，单位 {unit}" if unit else ""
+        lines.append(f"- {name}（{label}）：{low}~{high}{unit_text}")
+    return "\n".join(lines)
+
+
+def normalize_updates(raw, current=None):
+    """校验、夹紧并生成说明；未知参数、非数值和布尔值会被丢弃。"""
+    updates = {}
+    for name, value in (raw or {}).items():
+        if name not in PARAM_META or isinstance(value, bool):
+            continue
+        try:
+            updates[name] = float(value)
+        except (TypeError, ValueError):
+            continue
+    if not updates:
+        return {}, []
+    return _apply_and_notes(updates, current or {})
+
+
 def _extract_json(text):
     """从模型输出中提取 JSON 对象，兼容 Markdown 代码块和前后多余文字。"""
     text = (text or "").strip()
@@ -138,10 +162,6 @@ def _extract_json(text):
 
 def _llm_messages(text, current):
     """构造参数解析提示词：限定参数白名单、取值范围和输出格式。"""
-    spec_lines = []
-    for name, (label, low, high, unit, _) in PARAM_META.items():
-        unit_text = f"，单位 {unit}" if unit else ""
-        spec_lines.append(f"- {name}（{label}）：{low}~{high}{unit_text}")
     current_lines = [
         f"- {name}（{PARAM_META[name][0]}）：{current[name]}"
         for name in PARAM_META if name in current
@@ -150,7 +170,7 @@ def _llm_messages(text, current):
         "你是“光储荷协同调度系统”的参数解析器。把用户的中文指令解析成参数更新，"
         "只输出 JSON，不要输出解释、Markdown 代码块或多余文字。\n\n"
         "允许的参数（参数名（中文名）：取值范围）：\n"
-        + "\n".join(spec_lines)
+        + param_catalog()
         + "\n\n输出格式：\n"
         '{"updates": {"参数名": 数值}, "notes": "一句话说明"}\n\n'
         "规则：\n"
@@ -183,15 +203,5 @@ def parse_instruction_llm(text, current=None, config=None):
     if not isinstance(data, dict) or not isinstance(data.get("updates"), dict):
         return None
 
-    updates = {}
-    for name, value in data["updates"].items():
-        if name not in PARAM_META or isinstance(value, bool):
-            continue
-        try:
-            updates[name] = float(value)
-        except (TypeError, ValueError):
-            continue
-
-    if not updates:
-        return None
-    return _apply_and_notes(updates, current)
+    updates, notes = normalize_updates(data["updates"], current)
+    return (updates, notes) if updates else None
