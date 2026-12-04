@@ -10,6 +10,7 @@ from core.metrics import compute_metrics
 from core.ai.assistant import answer_question, generate_report
 from core.ai.llm import is_configured
 from core.ai.tuner import parse_instruction
+from core.storage import backend_label, list_scenarios, save_scenario
 from io import BytesIO
 import os
 import requests
@@ -19,8 +20,9 @@ API_BASE = os.getenv("PV_API_URL", "http://127.0.0.1:8000").rstrip("/")
 try:
     _secrets = st.secrets
     API_BASE = str(_secrets.get("PV_API_URL", API_BASE)).rstrip("/")
-    # 把 Secrets 中的大模型配置同步到环境变量，供 core/ai/llm.py 读取
-    for _secret_key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL"):
+    # 把 Secrets 中的配置同步到环境变量，供大模型与数据库模块读取
+    for _secret_key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL",
+                        "DATABASE_URL", "SUPABASE_DB_URL", "PV_DB_PATH"):
         if _secret_key in _secrets:
             os.environ[_secret_key] = str(_secrets[_secret_key])
 except Exception:
@@ -531,32 +533,53 @@ if nav_selection == "📊 核心调度与效益":
         st.info("后端服务未连接，已自动回退本地计算。启动命令：uvicorn backend.main:app --port 8000")
 
     st.markdown("**🗂 方案入库与历史记录**")
+    storage_name = backend_label()
     save_col, info_col = st.columns([1, 3])
     with save_col:
         if st.button("💾 保存当前方案", key="save_scenario"):
+            scenario_name = f"{'上传数据' if use_real_data else '样例数据'} · {storage_kwh:.0f} kWh"
+            scenario_params = {key: float(value) for key, value in params.items()
+                               if key != "emission_factor_ts"}
+            scenario_metrics = {key: (None if value is None else float(value))
+                                for key, value in metrics.items()}
+            saved = False
             try:
-                save_resp = requests.post(
-                    f"{API_BASE}/api/scenarios",
-                    json={
-                        "name": f"{'上传数据' if use_real_data else '样例数据'} · {storage_kwh:.0f} kWh",
-                        "params": {key: float(value) for key, value in params.items()
-                                   if key != "emission_factor_ts"},
-                        "metrics": {key: (None if value is None else float(value))
-                                    for key, value in metrics.items()},
-                    },
-                    timeout=30,
-                )
-                save_resp.raise_for_status()
-                st.success(f"已保存到 SQLite，方案 ID：{save_resp.json()['id']}")
+                saved_id, _ = save_scenario(scenario_name, scenario_params, scenario_metrics)
+                st.success(f"已保存到 {storage_name}，方案 ID：{saved_id}")
+                saved = True
             except Exception:
-                st.error("保存失败：请先启动 FastAPI 后端服务")
+                try:
+                    save_resp = requests.post(
+                        f"{API_BASE}/api/scenarios",
+                        json={"name": scenario_name, "params": scenario_params,
+                              "metrics": scenario_metrics},
+                        timeout=30,
+                    )
+                    save_resp.raise_for_status()
+                    st.success(f"已保存到 FastAPI 后端，方案 ID：{save_resp.json()['id']}")
+                    saved = True
+                except Exception:
+                    st.error("保存失败：数据库未连接。请检查 Streamlit Secrets 中的 SUPABASE_DB_URL")
+            if not saved:
+                st.caption(f"当前存储：{storage_name}")
     with info_col:
-        st.caption(f"存储位置：backend/pv_storage.db ｜ 接口文档：{API_BASE}/docs")
+        st.caption(f"存储：{storage_name} ｜ 数据表：scenarios / datasets")
+        if storage_name.startswith("SQLite"):
+            st.caption("提示：配置 SUPABASE_DB_URL 后，云端可持久化保存历史。")
 
     with st.expander("查看历史方案（最近 10 条）", expanded=False):
+        history = None
+        history_source = storage_name
         try:
-            history = requests.get(f"{API_BASE}/api/scenarios",
-                                   params={"limit": 10}, timeout=15).json()
+            history = list_scenarios(10)
+        except Exception:
+            try:
+                history = requests.get(f"{API_BASE}/api/scenarios",
+                                       params={"limit": 10}, timeout=15).json()
+                history_source = "FastAPI 后端"
+            except Exception:
+                st.caption("数据库未连接，历史记录不可用。请在 Streamlit Secrets 配置 SUPABASE_DB_URL。")
+        if history is not None:
             if history:
                 history_df = pd.DataFrame(history).rename(columns={
                     "id": "ID", "name": "方案名称", "created_at": "保存时间",
@@ -567,10 +590,9 @@ if nav_selection == "📊 核心调度与效益":
                 history_df["IRR"] = history_df["IRR"].apply(
                     lambda value: f"{value * 100:.1f}%" if value is not None else "—")
                 st.dataframe(history_df, use_container_width=True, hide_index=True)
+                st.caption(f"数据来源：{history_source}")
             else:
                 st.caption("暂无历史记录，点击上方「保存当前方案」即可入库。")
-        except Exception:
-            st.caption("后端未启动，历史记录不可用。启动：uvicorn backend.main:app --port 8000")
 
 elif nav_selection == "🔍 多方案深度对比":
     st.markdown("**🔍 多配置方案测算对比**")
