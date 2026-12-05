@@ -78,10 +78,10 @@ def parse_instruction(text, current=None):
     if "price_peak" not in updates and "price_valley" not in updates and ("价差" in text or "峰谷" in text):
         cur_peak = float(current.get("price_peak", 1.2))
         cur_valley = float(current.get("price_valley", 0.3))
-        if any(word in text for word in ("拉大", "扩大", "增大", "加大")):
+        if any(word in text for word in ("拉大", "扩大", "增大", "加大", "拉开")):
             updates["price_peak"] = cur_peak + 0.1
             updates["price_valley"] = max(0.05, cur_valley - 0.1)
-        elif any(word in text for word in ("缩小", "减小", "收窄")):
+        elif any(word in text for word in ("缩小", "减小", "收窄", "拉小", "压缩", "调小")):
             updates["price_peak"] = max(0.05, cur_peak - 0.1)
             updates["price_valley"] = cur_valley + 0.1
 

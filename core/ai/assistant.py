@@ -125,11 +125,11 @@ def extract_actions(report, current=None):
     return normalize_updates(raw, current or {})
 
 
-def _offline_answer(question, context, knowledge):
-    """未配置 Key 时的知识库 + 指标回答。"""
+def _offline_answer(question, context, knowledge, reason="当前未配置 API Key"):
+    """离线知识库回答；reason 用于说明为什么没有走大模型。"""
     ctx = context or {}
     m = ctx.get("metrics") or {}
-    lines = ["（当前未配置 API Key，以下为离线知识库回答）", ""]
+    lines = [f"（{reason}，以下为离线知识库回答）", ""]
 
     if knowledge:
         for item in knowledge:
@@ -146,7 +146,9 @@ def _offline_answer(question, context, knowledge):
         f"年减碳量：{_num(m.get('co2_reduction'), 1, ' 吨')}",
         f"- 减排经济性：{_num(ctx.get('carbon_economy'), 0, ' 元/吨')}",
         "",
-        "> 在左侧「AI 助手设置」填入 API Key（或改用本地 Ollama）后，可获得结合当前参数与知识库的完整对话回答。",
+        "> 在左侧「AI 助手设置」填入 API Key（或改用本地 Ollama）后，可获得结合当前参数与知识库的完整对话回答。"
+        if reason.startswith("当前未配置")
+        else "> 请检查 API Key、Base URL、模型名称和网络后重试。",
     ])
     return "\n".join(lines)
 
@@ -176,7 +178,7 @@ def answer_question(question, context, history=None, config=None):
     try:
         return chat_completion(messages, config)
     except Exception as exc:  # noqa: BLE001 - 任何失败都降级，保证页面可用
-        return _offline_answer(question, context, knowledge) + f"\n\n> 大模型调用失败：{exc}；已切换为离线回答。"
+        return _offline_answer(question, context, knowledge, reason=f"大模型调用失败：{exc}")
 
 
 def _fmt_hour_ranges(hours):
@@ -238,7 +240,11 @@ def _offline_explain(context):
     lines.extend(f"{i}. {tip}" for i, tip in enumerate(tips, 1))
     lines.extend([
         "",
-        "> 调参请手动在左侧「参数配置中心」修改后重新执行优化，系统不会根据 AI 输出自动改参数。",
+        "> AI 不会自动修改参数；点击下方“应用并重算”后才会生效。",
+        "",
+        "```json",
+        json.dumps({"actions": _offline_actions(ctx)}, ensure_ascii=False),
+        "```",
     ])
     return "\n".join(lines)
 
@@ -258,8 +264,12 @@ def explain_schedule(context, config=None):
                 "2. 给出日购电成本、日碳排放，以及相对无储能基线的变化，可补充年化指标；\n"
                 "3. 给出 1~2 条优化方向（如储能容量、峰谷价差、降碳权重），只做建议，不承诺收益；\n"
                 "4. 所有数字必须来自给定数据，不得编造，数据缺失写“—”；\n"
-                "5. 用简体中文，按“**调度逻辑** / **经济与碳排** / **优化建议**”三段输出，全文 300~500 字；\n"
-                "6. 你只负责解读，禁止输出参数修改指令、JSON 或任何自动执行动作。"
+                "5. 用简体中文，按“**调度逻辑** / **经济与碳排** / **优化建议**”三段输出，正文 300~500 字；\n"
+                "6. 正文最后追加一个 json 代码块作为可执行建议，格式为：\n"
+                '{"actions": [{"param": "参数名", "value": 数值, "reason": "一句话理由"}]}\n'
+                "7. param 只能从下面的参数白名单中选择，value 必须在范围内；给出 1~3 条；"
+                "没有合适建议时输出 {\"actions\": []}；JSON 代码块不计入正文字数。参数白名单：\n"
+                + param_catalog()
             ),
         },
         {"role": "user", "content": "当前系统数据：\n" + build_context_text(context)},

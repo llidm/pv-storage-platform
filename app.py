@@ -8,7 +8,7 @@ import numpy_financial as npf
 from core.optimizer import run_optimization
 from core.metrics import compute_metrics
 from core.ai.assistant import answer_question, explain_schedule, extract_actions, generate_report
-from core.ai.llm import is_configured
+from core.ai.llm import chat_completion, is_configured
 from core.ai.tuner import PARAM_META, parse_instruction, parse_instruction_llm
 from core.storage import backend_label, list_scenarios, save_scenario
 from core.auth import (
@@ -49,10 +49,19 @@ PARAM_KEY_MAP = {
 }
 
 
-def _fill_nl_command(text):
-    """快捷示例：填入指令并标记自动解析。"""
-    st.session_state["nl_param_command"] = text
-    st.session_state["nl_auto_submit"] = True
+def _action_rows(base, updates):
+    """把参数更新整理成“参数/当前值/建议值/单位”表格。"""
+    rows = []
+    for name, value in (updates or {}).items():
+        label, _, _, unit, digits = PARAM_META[name]
+        old = (base or {}).get(name)
+        rows.append({
+            "参数": label,
+            "当前值": "—" if old is None else f"{float(old):.{digits}f}",
+            "建议值": f"{value:.{digits}f}",
+            "单位": unit or "—",
+        })
+    return rows
 
 
 # ============ 内置样例数据（未上传CSV时的默认数据源） ============
@@ -881,7 +890,19 @@ elif nav_selection == "🤖 AI 智能助手":
             st.caption(f"来源：{applied_parser}")
     if ai_ready:
         model_name = ai_config.get("model") or "OpenAI 兼容模型"
-        st.success(f"已连接大模型（{model_name}），可进行方案解读、智能问答与报告生成。")
+        st.success(f"已配置大模型（{model_name}），可进行方案解读、智能问答与报告生成。")
+        st.caption(f"接口：{ai_config.get('base_url')}。该状态只表示配置已填写，实际可用性以调用结果为准。")
+        with st.expander("🔌 测试大模型连接", expanded=False):
+            if st.button("发起测试调用", key="ai_test_btn"):
+                with st.spinner("正在测试连接..."):
+                    try:
+                        reply = chat_completion(
+                            [{"role": "user", "content": "只回复：连接正常"}],
+                            ai_config, temperature=0, timeout=20,
+                        )
+                        st.success(f"连接正常：{reply[:80]}")
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"连接失败：{exc}")
     else:
         st.info("未检测到大模型配置：当前使用离线规则回答。云端接口请在左侧填入 API Key；"
                 "本地 Ollama 只需把 Base URL 改为 http://localhost:11434/v1，Key 可留空。")
@@ -906,33 +927,84 @@ elif nav_selection == "🤖 AI 智能助手":
         st.caption("把当前方案的成本、碳排放、逐时充放电与 SOC 交给大模型，用通俗语言解读调度逻辑。")
         if st.button("🧠 解读当前方案", type="primary", key="ai_explain_btn"):
             with st.spinner("AI 正在解读调度方案..."):
-                st.session_state.ai_explain = explain_schedule(ai_context, ai_config)
+                reply = explain_schedule(ai_context, ai_config)
+            st.session_state.ai_explain = reply
+            st.session_state.ai_explain_actions, st.session_state.ai_explain_notes = extract_actions(
+                reply, current_params
+            )
+            st.session_state.ai_explain_base = dict(current_params)
+
         if st.session_state.get("ai_explain"):
             st.markdown(st.session_state.ai_explain)
-            st.caption("AI 仅做解读，不会修改任何优化参数。")
+
+            explain_actions = st.session_state.get("ai_explain_actions") or {}
+            explain_notes = st.session_state.get("ai_explain_notes") or []
+            explain_base = st.session_state.get("ai_explain_base") or {}
+            stale = bool(explain_base) and any(
+                abs(float(current_params.get(name, 0)) - float(value)) > 1e-9
+                for name, value in explain_base.items()
+            )
+            if stale:
+                st.warning("当前参数已变化，这份解读已过期，请重新点击“解读当前方案”。")
+            if explain_actions:
+                with st.container(border=True):
+                    st.markdown("**⚡ 一键应用解读建议**")
+                    st.dataframe(_action_rows(explain_base, explain_actions),
+                                 hide_index=True, use_container_width=True)
+                    st.caption("应用后会按新参数重新优化。")
+                    if st.button("应用并重算", key="ai_explain_apply_btn", type="primary",
+                                 use_container_width=True, disabled=stale):
+                        updates = dict(explain_actions)
+                        notes = list(explain_notes)
+                        if use_real_data:
+                            dropped = [key for key in ("pv_capacity", "pv_efficiency") if key in updates]
+                            for key in dropped:
+                                updates.pop(key, None)
+                            if dropped:
+                                notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
+                        if updates:
+                            st.session_state["pending_param_update"] = {
+                                PARAM_KEY_MAP[name]: value for name, value in updates.items()
+                            }
+                            st.session_state["param_apply_notes"] = notes
+                            st.session_state["param_parser"] = "AI 方案解读建议"
+                            for key in ("ai_explain", "ai_explain_actions",
+                                        "ai_explain_notes", "ai_explain_base"):
+                                st.session_state.pop(key, None)
+                            st.rerun()
+                        else:
+                            st.warning("解读建议中的参数在当前数据模式下不可调整。")
+            else:
+                st.caption("本次解读未包含可执行参数建议。")
+            st.caption("AI 不会自动修改参数；点击“应用并重算”后才会生效。")
 
     with tab_tune:
-        st.caption("AI 只生成建议，点击“应用并重算”后才会修改参数。")
-        examples = ["储能降到 150 度", "降碳权重设为 0.5", "峰谷价差拉大"]
-        example_cols = st.columns(len(examples))
-        for idx, (col, example) in enumerate(zip(example_cols, examples)):
-            col.button(example, key=f"nl_example_{idx}", use_container_width=True,
-                       on_click=_fill_nl_command, args=(example,))
+        st.caption("输入调参指令后自动识别并修改左侧参数，无需二次确认。")
+        with st.expander("支持调整哪些参数和说法？"):
+            st.markdown(
+                "- 储能容量：`储能降到 150 度`、`储能容量设为 200`\n"
+                "- 充放电功率：`充电功率设为 80`、`放电功率降到 60`\n"
+                "- 光伏装机：`光伏装机提高到 800kW`\n"
+                "- 系统效率：`效率设为 95%`\n"
+                "- 电价：`峰段电价设为 1.3`、`平段电价 0.8`、`谷段电价 0.2`\n"
+                "- 峰谷价差：`峰谷价差拉大`、`峰谷价差收窄`、`峰谷价差拉小`\n"
+                "- 降碳权重：`降碳权重设为 0.5`"
+            )
+            st.caption("配置可用的大模型时支持更自由的说法；离线规则只识别上面的固定表达。")
 
         with st.form("nl_tune_form"):
             command = st.text_input("调参指令", key="nl_param_command",
-                                    placeholder="例如：储能减半，峰谷价差拉大")
-            submitted = st.form_submit_button("💡 生成建议", type="primary")
+                                    placeholder="例如：储能降到 150 度，峰谷价差拉大")
+            submitted = st.form_submit_button("应用并重算", type="primary")
 
-        auto_submit = st.session_state.pop("nl_auto_submit", False)
-        if submitted or auto_submit:
+        if submitted:
             if not command.strip():
                 st.warning("请先输入调参指令。")
             else:
                 updates, notes, parser = {}, [], "离线规则解析"
                 llm_result = None
                 if ai_ready:
-                    with st.spinner("大模型正在解析..."):
+                    with st.spinner("大模型正在解析并应用..."):
                         llm_result = parse_instruction_llm(command, current_params, ai_config)
                 if llm_result:
                     updates, notes = llm_result
@@ -946,52 +1018,14 @@ elif nav_selection == "🤖 AI 智能助手":
                     if dropped:
                         notes.append("当前使用上传数据，光伏装机/效率不可调，已忽略相关修改")
                 if not updates:
-                    st.session_state.pop("param_suggestions", None)
                     st.warning("没有识别到可调整的参数。可以试试：储能降到 150 度 / 峰谷价差拉大 / 降碳权重设为 0.5。")
                 else:
-                    st.session_state["param_suggestions"] = {
-                        "updates": updates,
-                        "notes": notes,
-                        "parser": parser,
-                        "base": dict(current_params),
-                    }
-
-        suggestion = st.session_state.get("param_suggestions")
-        if suggestion:
-            base = suggestion["base"]
-            stale = any(
-                abs(float(current_params.get(name, 0)) - float(value)) > 1e-9
-                for name, value in base.items()
-            )
-            if stale:
-                st.warning("当前参数已发生变化，以下建议可能已过期，请重新生成。")
-
-            rows = []
-            for name, value in suggestion["updates"].items():
-                label, _, _, unit, digits = PARAM_META[name]
-                old = base.get(name)
-                rows.append({
-                    "参数": label,
-                    "当前值": "—" if old is None else f"{float(old):.{digits}f}",
-                    "建议值": f"{value:.{digits}f}",
-                    "单位": unit or "—",
-                })
-            with st.container(border=True):
-                st.markdown("**建议预览（尚未应用）**")
-                st.dataframe(rows, hide_index=True, use_container_width=True)
-                st.caption(f"解析方式：{suggestion['parser']}")
-                if st.button("⚡ 应用并重算", key="nl_apply_btn", type="primary",
-                             use_container_width=True, disabled=stale):
                     st.session_state["pending_param_update"] = {
-                        PARAM_KEY_MAP[name]: value
-                        for name, value in suggestion["updates"].items()
+                        PARAM_KEY_MAP[name]: value for name, value in updates.items()
                     }
-                    st.session_state["param_apply_notes"] = suggestion["notes"]
-                    st.session_state["param_parser"] = suggestion["parser"]
-                    st.session_state.pop("param_suggestions", None)
+                    st.session_state["param_apply_notes"] = notes
+                    st.session_state["param_parser"] = parser
                     st.rerun()
-                if stale:
-                    st.caption("参数已变更，重新生成建议后才能应用。")
 
     with tab_chat:
         st.caption("AI 会结合当前参数、计算结果和内置知识库回答。")
