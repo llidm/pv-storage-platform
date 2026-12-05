@@ -74,6 +74,10 @@ class SensitivityRequest(BaseOptimizeRequest):
     price_factors: list[float] = Field(default=[0.8, 0.9, 1.0, 1.1, 1.2], min_length=1, max_length=20)
 
 
+class ParetoRequest(BaseOptimizeRequest):
+    steps: int = Field(default=11, ge=3, le=41)
+
+
 def _clean(value):
     """把 numpy 类型转为可 JSON 序列化的原生类型。"""
     if isinstance(value, dict):
@@ -179,6 +183,76 @@ def sensitivity_analysis(req: SensitivityRequest):
             }
         )
     return {"results": results}
+
+
+def _daily_cost_carbon(dispatch, price, emission):
+    """把一次调度结果折算为日运行成本（购电+衰减+需量）与日碳排放。"""
+    energy_cost = float((dispatch["grid_buy"] * price).sum())
+    degradation = 0.05 * float((dispatch["charge"] + dispatch["discharge"]).sum())
+    demand = 30.0 * float(dispatch["peak_demand"])
+    cost = energy_cost + degradation + demand
+    carbon = float((dispatch["grid_buy"] * emission).sum())
+    return cost, carbon
+
+
+def _weight_grid(steps):
+    """在 0~1 间生成扫描权重；碳价等效区间内加密，避免经济—碳排权衡点被均匀步长跳过。"""
+    if steps <= 2:
+        return [0.0, 1.0][:steps]
+    kappa = 0.1  # 与优化器中的碳排折算系数保持一致
+    prices = np.logspace(-0.5, 2.0, steps - 2)  # 等效碳价 0.32~100 元/kg
+    weights = [0.0] + [float(price / (price + kappa)) for price in prices] + [1.0]
+    return sorted({round(weight, 6) for weight in weights})
+
+
+def _pareto_front(points):
+    """按成本升序筛选非支配解：成本与碳排同时最小。"""
+    front = []
+    best_carbon = float("inf")
+    for point in sorted(points, key=lambda item: (item["cost"], item["carbon"])):
+        if point["carbon"] < best_carbon - 1e-6:
+            front.append(point)
+            best_carbon = point["carbon"]
+    return front
+
+
+@app.post("/api/pareto")
+def pareto_analysis(req: ParetoRequest):
+    """降碳权重 0~1 扫描，输出经济—碳排权衡点与非支配前沿。"""
+    pv = np.asarray(req.pv, dtype=float)
+    load = np.asarray(req.load, dtype=float)
+    price = np.asarray(req.price_buy, dtype=float)
+    emission = np.asarray(req.emission_factor_ts, dtype=float)
+    baseline_grid_buy = np.maximum(0, load - pv)
+
+    points = []
+    for weight in _weight_grid(req.steps):
+        params = req.params.model_dump()
+        params["emission_factor_ts"] = emission
+        params["carbon_weight"] = float(weight)
+        dispatch = run_optimization(pv, load, price, params)
+        if dispatch is None:
+            continue
+        cost, carbon = _daily_cost_carbon(dispatch, price, emission)
+        points.append(
+            {
+                "weight": round(float(weight), 4),
+                "cost": cost,
+                "carbon": carbon,
+            }
+        )
+
+    if not points:
+        raise HTTPException(status_code=500, detail="权重扫描求解失败，请检查输入参数")
+
+    baseline_cost = float((baseline_grid_buy * price).sum()) + 30.0 * float(baseline_grid_buy.max())
+    baseline_carbon = float((baseline_grid_buy * emission).sum())
+    return {
+        "points": _clean(points),
+        "pareto": _clean(_pareto_front(points)),
+        "baseline": {"cost": baseline_cost, "carbon": baseline_carbon},
+        "steps": len(points),
+    }
 
 
 @app.post("/api/datasets", status_code=201)

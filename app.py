@@ -49,6 +49,16 @@ PARAM_KEY_MAP = {
 }
 
 
+def pareto_weight_grid(steps=11):
+    """与后端一致的权重扫描网格：高降碳权重区间加密，避免权衡点被均匀步长跳过。"""
+    if steps <= 2:
+        return [0.0, 1.0][:steps]
+    kappa = 0.1
+    prices = np.logspace(-0.5, 2.0, steps - 2)
+    weights = [0.0] + [float(price / (price + kappa)) for price in prices] + [1.0]
+    return sorted({round(weight, 6) for weight in weights})
+
+
 def _action_rows(base, updates):
     """把参数更新整理成“参数/当前值/建议值/单位”表格。"""
     rows = []
@@ -743,6 +753,119 @@ elif nav_selection == "🔍 多方案深度对比":
         "margin": dict(t=60)
     })
     st.plotly_chart(fig_compare, use_container_width=True)
+
+    st.markdown("---")
+    st.markdown("**⚖️ 经济—碳排权衡前沿（帕累托）**")
+    st.caption("系统在降碳权重 0~1 之间按碳价等效取 11 档（高权重区间加密），输出每档的日运行成本与日碳排放，并筛出非支配解形成帕累托前沿。")
+    pareto_points = []
+    pareto_front = []
+    pareto_baseline = {}
+    pareto_api_used = False
+    try:
+        pareto_resp = requests.post(
+            f"{API_BASE}/api/pareto",
+            json={
+                "pv": pv_forecast.tolist(),
+                "load": load_forecast.tolist(),
+                "price_buy": price_buy.tolist(),
+                "emission_factor_ts": emission_factor_ts.tolist(),
+                "params": {
+                    "storage_kwh": float(storage_kwh),
+                    "p_ch_max": float(p_ch_max),
+                    "p_dis_max": float(p_dis_max),
+                    "carbon_weight": float(carbon_weight),
+                },
+                "steps": 11,
+            },
+            timeout=90,
+        )
+        pareto_resp.raise_for_status()
+        pareto_payload = pareto_resp.json()
+        pareto_points = pareto_payload["points"]
+        pareto_front = pareto_payload["pareto"]
+        pareto_baseline = pareto_payload["baseline"]
+        pareto_api_used = True
+    except Exception:
+        for weight in pareto_weight_grid(11):
+            temp_params = params.copy()
+            temp_params["carbon_weight"] = float(weight)
+            res_temp = run_optimization(pv_forecast, load_forecast, price_buy, temp_params)
+            if res_temp is None:
+                continue
+            daily_energy_cost = float((res_temp["grid_buy"] * price_buy).sum())
+            daily_degradation = 0.05 * float((res_temp["charge"] + res_temp["discharge"]).sum())
+            daily_demand = 30.0 * float(res_temp["peak_demand"])
+            pareto_points.append({
+                "weight": round(float(weight), 2),
+                "cost": daily_energy_cost + daily_degradation + daily_demand,
+                "carbon": float((res_temp["grid_buy"] * emission_factor_ts).sum()),
+            })
+        pareto_points.sort(key=lambda item: (item["cost"], item["carbon"]))
+        best_carbon = float("inf")
+        for point in pareto_points:
+            if point["carbon"] < best_carbon - 1e-6:
+                pareto_front.append(point)
+                best_carbon = point["carbon"]
+        baseline_energy_cost = float((baseline_grid_buy * price_buy).sum())
+        baseline_demand = 30.0 * float(baseline_grid_buy.max())
+        pareto_baseline = {
+            "cost": baseline_energy_cost + baseline_demand,
+            "carbon": float((baseline_grid_buy * emission_factor_ts).sum()),
+        }
+
+    st.caption("🧮 计算来源：FastAPI 后端" if pareto_api_used
+               else "后端未连接，当前使用本地计算")
+    if pareto_points:
+        fig_pareto = go.Figure()
+        fig_pareto.add_trace(go.Scatter(
+            x=[point["cost"] for point in pareto_points],
+            y=[point["carbon"] for point in pareto_points],
+            mode="markers",
+            name="权重扫描点",
+            marker=dict(color="#bdbdbd", size=7),
+            text=[f"权重 {point['weight']:.3f}" for point in pareto_points],
+            hovertemplate="成本 %{x:.0f} 元<br>碳排 %{y:.1f} kg<br>%{text}<extra></extra>",
+        ))
+        fig_pareto.add_trace(go.Scatter(
+            x=[point["cost"] for point in pareto_front],
+            y=[point["carbon"] for point in pareto_front],
+            mode="lines+markers",
+            name="帕累托前沿",
+            line=dict(color="#2e7d32", width=3),
+            marker=dict(color="#2e7d32", size=9, symbol="diamond"),
+            hovertemplate="成本 %{x:.0f} 元<br>碳排 %{y:.1f} kg<extra></extra>",
+        ))
+        if res is not None:
+            current_cost = (float((res["grid_buy"] * price_buy).sum())
+                            + 0.05 * float((res["charge"] + res["discharge"]).sum())
+                            + 30.0 * float(res["peak_demand"]))
+            current_carbon = float((res["grid_buy"] * emission_factor_ts).sum())
+            fig_pareto.add_trace(go.Scatter(
+                x=[current_cost], y=[current_carbon],
+                mode="markers+text", name="当前方案",
+                text=[f"当前权重 {carbon_weight:.2f}"], textposition="top center",
+                marker=dict(color="#e53935", size=13, symbol="star"),
+                hovertemplate="成本 %{x:.0f} 元<br>碳排 %{y:.1f} kg<extra></extra>",
+            ))
+        fig_pareto.add_trace(go.Scatter(
+            x=[pareto_baseline["cost"]], y=[pareto_baseline["carbon"]],
+            mode="markers+text", name="无储能基线",
+            text=["无储能基线"], textposition="bottom right",
+            marker=dict(color="#78909c", size=11, symbol="x"),
+            hovertemplate="成本 %{x:.0f} 元<br>碳排 %{y:.1f} kg<extra></extra>",
+        ))
+        fig_pareto.update_layout(**{
+            **layout_theme,
+            "title": "经济—碳排权衡前沿（相对无储能基线）",
+            "xaxis": dict(title="日运行成本（元/日）", showgrid=True, gridcolor='#f0f0f0', zeroline=False),
+            "yaxis": dict(title="日碳排放（kgCO₂/日）", showgrid=True, gridcolor='#f0f0f0', zeroline=False),
+            "height": 480,
+            "margin": dict(t=60),
+        })
+        st.plotly_chart(fig_pareto, use_container_width=True)
+        st.caption("沿前沿由左上向右下移动，表示用更高的运行成本换取更低的碳排放；红星为当前权重下的方案，灰叉为不配置储能的基线。")
+    else:
+        st.caption("当前数据下未得到有效扫描结果，请检查输入参数或后端状态。")
 
 elif nav_selection == "📉 敏感性边界分析":
     st.markdown("**📉 电价波动敏感性分析**")
