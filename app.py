@@ -628,11 +628,6 @@ if nav_selection == "📊 核心调度与效益":
                 unsafe_allow_html=True)
     st.plotly_chart(fig3, use_container_width=True)
     st.caption(f"当前数据源：{'上传的真实时序 CSV' if use_real_data else '内置样例数据（未上传 CSV 时默认使用）'}")
-    if api_used:
-        st.caption(f"🧮 计算服务：FastAPI 后端已连接（{API_BASE}）")
-    else:
-        st.caption("🧮 计算服务：Streamlit 云端本地计算")
-
     st.markdown("**🗂 方案入库与历史记录**")
     storage_name = backend_label()
     if user is None:
@@ -734,8 +729,6 @@ elif nav_selection == "🔍 多方案深度对比":
                 })
     df_compare = pd.DataFrame(compare_results)
     st.dataframe(df_compare, use_container_width=True, hide_index=True)
-    st.caption("🧮 计算来源：FastAPI 后端" if compare_api_used
-               else "后端未连接，当前使用本地计算")
     fig_compare = go.Figure()
     fig_compare.add_trace(
         go.Bar(x=df_compare["储能容量"], y=[float(x.split()[0]) for x in df_compare["年减碳量"]], name="年减碳量 (吨)",
@@ -813,8 +806,6 @@ elif nav_selection == "🔍 多方案深度对比":
             "carbon": float((baseline_grid_buy * emission_factor_ts).sum()),
         }
 
-    st.caption("🧮 计算来源：FastAPI 后端" if pareto_api_used
-               else "后端未连接，当前使用本地计算")
     if pareto_points:
         fig_pareto = go.Figure()
         fig_pareto.add_trace(go.Scatter(
@@ -919,8 +910,6 @@ elif nav_selection == "📉 敏感性边界分析":
                     "静态回收期 (年)": payback
                 })
     df_sens = pd.DataFrame(sensitivity_results)
-    st.caption("🧮 计算来源：FastAPI 后端" if sensitivity_api_used
-               else "后端未连接，当前使用本地计算")
     fig_sens = go.Figure()
     fig_sens.add_trace(
         go.Bar(x=df_sens["电价情景"], y=df_sens["年电费节省 (万元)"], name="年电费节省 (万元)", marker_color='#81c784',
